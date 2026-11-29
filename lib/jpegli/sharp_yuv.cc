@@ -323,6 +323,57 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
   const size_t N = hwy::HWY_NAMESPACE::Lanes(d);
 
   const bool have_rgb_input = m->input_rgb[0].HasData();
+  const bool has_top_halo = (y0 > 0);
+  const bool has_bot_halo = (y1 < static_cast<size_t>(cinfo->image_height));
+
+  // Populate 1-row chroma halo above (converged last chroma row of previous
+  // iMCU) and below (box-downsampled first 2 rows of next iMCU, already
+  // available because ProcessiMCURows delays by one iMCU row).
+  if (has_top_halo) {
+    const size_t y_prev_out = y0 / 2 - 1;
+    memcpy(best_cb_ws->Row(0), m->raw_data[1]->Row(y_prev_out),
+           down_width * sizeof(float));
+    memcpy(best_cr_ws->Row(0), m->raw_data[2]->Row(y_prev_out),
+           down_width * sizeof(float));
+  }
+  if (has_bot_halo) {
+    for (size_t iy = 0; iy < 2; ++iy) {
+      const size_t yy = y1 + iy;
+      const float* row_y =
+          have_rgb_input ? nullptr : m->input_buffer[0].Row(yy);
+      const float* row_cb =
+          have_rgb_input ? nullptr : m->input_buffer[1].Row(yy);
+      const float* row_cr =
+          have_rgb_input ? nullptr : m->input_buffer[2].Row(yy);
+      const float* row_r = have_rgb_input ? m->input_rgb[0].Row(yy) : nullptr;
+      const float* row_g = have_rgb_input ? m->input_rgb[1].Row(yy) : nullptr;
+      const float* row_b = have_rgb_input ? m->input_rgb[2].Row(yy) : nullptr;
+      float* lr_out = lin_r_ws->Row(iy);
+      float* lg_out = lin_g_ws->Row(iy);
+      float* lb_out = lin_b_ws->Row(iy);
+      for (size_t x = 0; x + N <= xsize_padded; x += N) {
+        Vec<D> r, g, b;
+        if (have_rgb_input) {
+          r = LoadU(d, row_r + x);
+          g = LoadU(d, row_g + x);
+          b = LoadU(d, row_b + x);
+        } else {
+          auto py = LoadU(d, row_y + x);
+          auto pcb = LoadU(d, row_cb + x);
+          auto pcr = LoadU(d, row_cr + x);
+          YCbCrToRGB_SIMD(d, py, pcb, pcr, &r, &g, &b);
+        }
+        StoreU(GammaToLinear_SIMD(d, r), d, lr_out + x);
+        StoreU(GammaToLinear_SIMD(d, g), d, lg_out + x);
+        StoreU(GammaToLinear_SIMD(d, b), d, lb_out + x);
+      }
+    }
+    BoxDownsampleRow(lin_r_ws->Row(0), lin_g_ws->Row(0), lin_b_ws->Row(0),
+                     lin_r_ws->Row(1), lin_g_ws->Row(1), lin_b_ws->Row(1),
+                     down_width, best_cb_ws->Row(actual_down_height + 1),
+                     best_cr_ws->Row(actual_down_height + 1));
+  }
+
   // Read pre-transform sRGB directly (if available) or convert from YCbCr.
   for (size_t y = 0; y < iMCU_height; ++y) {
     const float* row_y = m->smooth_input[0]->Row(y0 + y);
@@ -383,9 +434,10 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
 
     BoxDownsampleRow(r0, g0, b0, r1, g1, b1, down_width, dcb, dcr);
 
-    // Also initialize best_cb/cr = target_cb/cr
-    memcpy(best_cb_ws->Row(y), dcb, down_width * sizeof(float));
-    memcpy(best_cr_ws->Row(y), dcr, down_width * sizeof(float));
+    // Initialize best_cb/cr at offset +1 (row 0 = top halo,
+    // row actual_down_height + 1 = bottom halo).
+    memcpy(best_cb_ws->Row(y + 1), dcb, down_width * sizeof(float));
+    memcpy(best_cr_ws->Row(y + 1), dcr, down_width * sizeof(float));
   }
 
   // Distance-aware Chroma update damping: at high quality (distance <= 1.2)
@@ -408,21 +460,30 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
     float diff_y_sum = 0.0f;
     auto acc_y = Zero(d);
 
-    // Padding for upsampling (all rows for this iteration)
-    for (size_t y = 0; y < actual_down_height; ++y) {
-      best_cb_ws->PadRow(y, down_width, 1);
-      best_cr_ws->PadRow(y, down_width, 1);
+    if (!has_top_halo) {
+      memcpy(best_cb_ws->Row(0), best_cb_ws->Row(1), down_width * sizeof(float));
+      memcpy(best_cr_ws->Row(0), best_cr_ws->Row(1), down_width * sizeof(float));
+    }
+    if (!has_bot_halo) {
+      memcpy(best_cb_ws->Row(actual_down_height + 1),
+             best_cb_ws->Row(actual_down_height), down_width * sizeof(float));
+      memcpy(best_cr_ws->Row(actual_down_height + 1),
+             best_cr_ws->Row(actual_down_height), down_width * sizeof(float));
     }
 
-    // Pass 1: Upsample current best_cb/cr
+    // Padding for upsampling (all rows including top/bottom halo)
+    for (size_t r = 0; r < actual_down_height + 2; ++r) {
+      best_cb_ws->PadRow(r, down_width, 1);
+      best_cr_ws->PadRow(r, down_width, 1);
+    }
+
+    // Pass 1: Upsample current best_cb/cr using top/bottom halo neighbors
     for (size_t y = 0; y < actual_down_height; ++y) {
-      size_t y_prev = (y == 0) ? 0 : y - 1;
-      size_t y_next = (y + 1 == actual_down_height) ? y : y + 1;
-      TentUpsampleRow(best_cb_ws->Row(y_prev), best_cb_ws->Row(y),
-                      best_cb_ws->Row(y_next), down_width, up_cb_ws->Row(y * 2),
+      TentUpsampleRow(best_cb_ws->Row(y), best_cb_ws->Row(y + 1),
+                      best_cb_ws->Row(y + 2), down_width, up_cb_ws->Row(y * 2),
                       up_cb_ws->Row(y * 2 + 1));
-      TentUpsampleRow(best_cr_ws->Row(y_prev), best_cr_ws->Row(y),
-                      best_cr_ws->Row(y_next), down_width, up_cr_ws->Row(y * 2),
+      TentUpsampleRow(best_cr_ws->Row(y), best_cr_ws->Row(y + 1),
+                      best_cr_ws->Row(y + 2), down_width, up_cr_ws->Row(y * 2),
                       up_cr_ws->Row(y * 2 + 1));
     }
 
@@ -462,8 +523,8 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
         }
       }
 
-      float* row_best_cb = best_cb_ws->Row(y);
-      float* row_best_cr = best_cr_ws->Row(y);
+      float* row_best_cb = best_cb_ws->Row(y + 1);
+      float* row_best_cr = best_cr_ws->Row(y + 1);
       float* row_err_cb = err_cb_ws->Row(y);
       float* row_err_cr = err_cr_ws->Row(y);
       float* row_tgt_cb = target_cb_ws->Row(y);
@@ -507,8 +568,8 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
     size_t copy_y = std::min(y_out, actual_down_height - 1);
     float* row_out_cb = m->raw_data[1]->Row(y_out0 + y_out);
     float* row_out_cr = m->raw_data[2]->Row(y_out0 + y_out);
-    memcpy(row_out_cb, best_cb_ws->Row(copy_y), down_width * sizeof(float));
-    memcpy(row_out_cr, best_cr_ws->Row(copy_y), down_width * sizeof(float));
+    memcpy(row_out_cb, best_cb_ws->Row(copy_y + 1), down_width * sizeof(float));
+    memcpy(row_out_cr, best_cr_ws->Row(copy_y + 1), down_width * sizeof(float));
   }
 }
 

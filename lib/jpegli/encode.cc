@@ -529,7 +529,10 @@ void AllocateBuffers(j_compress_ptr cinfo) {
       m->sharpyuv_workspace[i].Allocate(cinfo, iMCU_height, xsize_full);
     }
     for (int i = 7; i < 13; ++i) {
-      m->sharpyuv_workspace[i].Allocate(cinfo, iMCU_height / 2, xsize_full / 2);
+      // Allocate 2 extra halo rows (1 above, 1 below) for best_cb/best_cr
+      // (slots 9 and 10) to avoid vertical clamping seams at iMCU boundaries.
+      size_t h = (i == 9 || i == 10) ? (iMCU_height / 2 + 2) : (iMCU_height / 2);
+      m->sharpyuv_workspace[i].Allocate(cinfo, h, xsize_full / 2);
     }
   }
 }
