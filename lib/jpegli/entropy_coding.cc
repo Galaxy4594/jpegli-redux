@@ -23,6 +23,61 @@
 #include "lib/jpegli/huffman.h"
 #include "lib/jpegli/memory_manager.h"
 
+#ifndef JPEGLI_ENTROPY_OPT_SHARED_
+#define JPEGLI_ENTROPY_OPT_SHARED_
+namespace jpegli {
+namespace {
+
+struct CandidateScan {
+  uint8_t ss;
+  uint8_t se;
+  uint8_t ah;
+  uint8_t al;
+  bool operator==(const CandidateScan& o) const {
+    return ss == o.ss && se == o.se && ah == o.ah && al == o.al;
+  }
+};
+
+struct PreparedACBlock {
+  uint64_t nonzero[4];  // AC bitmask (bit 0 clear) for al = 0..3
+  uint8_t sizes[32];    // 4-bit packed bit-lengths (2 positions per byte)
+  inline uint8_t size_at(int k) const {
+    return (sizes[k >> 1] >> ((k & 1) << 2)) & 0xF;
+  }
+  inline void set_size(int k, uint8_t sz) {
+    sizes[k >> 1] |= static_cast<uint8_t>((sz & 0xF) << ((k & 1) << 2));
+  }
+};
+
+inline uint64_t FinalizeACScanCostShared(uint32_t freq[257], uint64_t raw_bits,
+                                         uint64_t restarts, size_t stride) {
+  freq[256] = 1;  // Sentinel for all-1s code
+  uint8_t depth[257] = {};
+  uint32_t sym_count = 0;
+  for (int s = 0; s < 256; ++s) {
+    if (freq[s] > 0) ++sym_count;
+  }
+  if (sym_count == 0) {
+    freq[0] = 1;
+    sym_count = 1;
+  }
+  CreateHuffmanTree(freq, 257, kJpegHuffmanMaxBitLength, depth);
+
+  uint64_t huff_bits = 0;
+  for (int s = 0; s < 256; ++s) {
+    if (freq[s] > 0) {
+      huff_bits += static_cast<uint64_t>(freq[s]) * depth[s];
+    }
+  }
+  uint64_t payload_bits = (huff_bits + raw_bits + restarts * 23) * stride + 7;
+  uint64_t header_bits = (10 + 2 + 2 + 1 + 16 + sym_count) * 8;
+  return payload_bits + header_bits;
+}
+
+}  // namespace
+}  // namespace jpegli
+#endif  // JPEGLI_ENTROPY_OPT_SHARED_
+
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "lib/jpegli/entropy_coding.cc"
 #include <hwy/foreach_target.h>
@@ -50,19 +105,9 @@ void ComputeACMasksSIMD(const coeff_t* block, int al, uint64_t* nz_any_out,
   uint64_t nz_cur = 0;
   for (size_t k = 0; k < DCTSIZE2; k += N) {
     const auto v = LoadU(d16, block + k);
-    const auto m_any = Ne(v, zero);
-    uint8_t b_any[2] = {0, 0};
-    StoreMaskBits(d16, m_any, b_any);
-    uint64_t bits_any =
-        static_cast<uint64_t>(b_any[0]) | (static_cast<uint64_t>(b_any[1]) << 8);
-    nz_any |= bits_any << k;
+    nz_any |= BitsFromMask(d16, Ne(v, zero)) << k;
     if (al > 0) {
-      const auto m_cur = Ge(Abs(v), thresh);
-      uint8_t b_cur[2] = {0, 0};
-      StoreMaskBits(d16, m_cur, b_cur);
-      uint64_t bits_cur = static_cast<uint64_t>(b_cur[0]) |
-                          (static_cast<uint64_t>(b_cur[1]) << 8);
-      nz_cur |= bits_cur << k;
+      nz_cur |= BitsFromMask(d16, Ge(Abs(v), thresh)) << k;
     }
   }
   *nz_any_out = nz_any;
@@ -79,18 +124,10 @@ void ComputeACMultiMasksSIMD(const coeff_t* block, uint64_t nz_out[4]) {
   uint64_t nz0 = 0, nz1 = 0, nz2 = 0, nz3 = 0;
   for (size_t k = 0; k < DCTSIZE2; k += N) {
     const auto a = Abs(LoadU(d16, block + k));
-    uint8_t b[2] = {0, 0};
-    StoreMaskBits(d16, Ge(a, v1), b);
-    nz0 |= (static_cast<uint64_t>(b[0]) | (static_cast<uint64_t>(b[1]) << 8)) << k;
-    b[0] = b[1] = 0;
-    StoreMaskBits(d16, Ge(a, v2), b);
-    nz1 |= (static_cast<uint64_t>(b[0]) | (static_cast<uint64_t>(b[1]) << 8)) << k;
-    b[0] = b[1] = 0;
-    StoreMaskBits(d16, Ge(a, v4), b);
-    nz2 |= (static_cast<uint64_t>(b[0]) | (static_cast<uint64_t>(b[1]) << 8)) << k;
-    b[0] = b[1] = 0;
-    StoreMaskBits(d16, Ge(a, v8), b);
-    nz3 |= (static_cast<uint64_t>(b[0]) | (static_cast<uint64_t>(b[1]) << 8)) << k;
+    nz0 |= BitsFromMask(d16, Ge(a, v1)) << k;
+    nz1 |= BitsFromMask(d16, Ge(a, v2)) << k;
+    nz2 |= BitsFromMask(d16, Ge(a, v4)) << k;
+    nz3 |= BitsFromMask(d16, Ge(a, v8)) << k;
   }
   nz_out[0] = nz0 & ~uint64_t{1};
   nz_out[1] = nz1 & ~uint64_t{1};
@@ -98,44 +135,7 @@ void ComputeACMultiMasksSIMD(const coeff_t* block, uint64_t nz_out[4]) {
   nz_out[3] = nz3 & ~uint64_t{1};
 }
 
-// NOLINTNEXTLINE(google-readability-namespace-comments)
-}  // namespace HWY_NAMESPACE
-}  // namespace jpegli
-HWY_AFTER_NAMESPACE();
-
-#if HWY_ONCE
-namespace jpegli {
-
-size_t MaxNumTokensPerMCURow(j_compress_ptr cinfo) {
-  int MCUs_per_row = DivCeil(cinfo->image_width, 8 * cinfo->max_h_samp_factor);
-  size_t blocks_per_mcu = 0;
-  for (int c = 0; c < cinfo->num_components; ++c) {
-    jpeg_component_info* comp = &cinfo->comp_info[c];
-    blocks_per_mcu +=
-        static_cast<size_t>(comp->h_samp_factor) * comp->v_samp_factor;
-  }
-  return kDCTBlockSize * blocks_per_mcu * MCUs_per_row;
-}
-
-size_t EstimateNumTokens(j_compress_ptr cinfo, size_t mcu_y, size_t ysize_mcus,
-                         size_t num_tokens, size_t max_per_row) {
-  size_t estimate;
-  if (mcu_y == 0) {
-    estimate = 4 * max_per_row;
-  } else {
-    estimate = (4 * ysize_mcus * num_tokens) / (3 * mcu_y);
-  }
-  size_t mcus_left = ysize_mcus - mcu_y;
-  return std::min(mcus_left * max_per_row,
-                  std::max(max_per_row, estimate > num_tokens ? estimate - num_tokens : max_per_row));
-}
-
-namespace {
-HWY_EXPORT(ComputeTokensSequential);
-HWY_EXPORT(ComputeACMasksSIMD);
-HWY_EXPORT(ComputeACMultiMasksSIMD);
-
-inline int TrailingZeros64Fast(uint64_t v) {
+HWY_INLINE int TrailingZeros64SIMD(uint64_t v) {
 #if defined(_MSC_VER) && !defined(__clang__)
   unsigned long idx;
   _BitScanForward64(&idx, v);
@@ -145,7 +145,17 @@ inline int TrailingZeros64Fast(uint64_t v) {
 #endif
 }
 
-inline int PopCount64Fast(uint64_t v) {
+HWY_INLINE int LeadingZeros64SIMD(uint64_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  unsigned long idx;
+  _BitScanReverse64(&idx, v);
+  return 63 - static_cast<int>(idx);
+#else
+  return __builtin_clzll(v);
+#endif
+}
+
+HWY_INLINE int PopCount64SIMD(uint64_t v) {
 #if defined(_MSC_VER) && !defined(__clang__)
   return static_cast<int>(__popcnt64(v));
 #else
@@ -153,25 +163,328 @@ inline int PopCount64Fast(uint64_t v) {
 #endif
 }
 
-void TokenizeProgressiveDC(const coeff_t* coeffs, int context, int Al,
-                           coeff_t* last_dc_coeff, Token** next_token) {
-  coeff_t temp2;
-  coeff_t temp;
-  temp2 = coeffs[0] >> Al;
-  temp = temp2 - *last_dc_coeff;
-  *last_dc_coeff = temp2;
-  temp2 = temp;
-  if (temp < 0) {
-    temp = -temp;
-    temp2--;
+void PrepareACSampleSIMD(j_compress_ptr cinfo, int comp_idx, size_t stride,
+                         std::vector<PreparedACBlock>* sample) {
+  jpeg_comp_master* m = cinfo->master;
+  const jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+  size_t idx = 0;
+  for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
+    JBLOCKARRAY blocks = (*cinfo->mem->access_virt_barray)(
+        reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx], by,
+        1, FALSE);
+    for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx, ++idx) {
+      if ((idx % stride) != 0) continue;
+      const coeff_t* blk = &blocks[0][bx][0];
+      PreparedACBlock pb = {};
+      ComputeACMultiMasksSIMD(blk, pb.nonzero);
+      uint64_t nz = pb.nonzero[0];
+      while (nz != 0) {
+        int k = TrailingZeros64SIMD(nz);
+        nz &= nz - 1;
+        int v = blk[k];
+        uint32_t a = static_cast<uint32_t>(v < 0 ? -v : v);
+        pb.set_size(k, static_cast<uint8_t>(
+                           jpegli::FloorLog2Nonzero<uint32_t>(a) + 1));
+      }
+      sample->push_back(pb);
+    }
   }
-  int nbits = (temp == 0) ? 0 : (jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1);
-  int bits = temp2 & ((1 << nbits) - 1);
-  *(*next_token)++ = Token(context, nbits, bits);
 }
 
-void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
-                               int context, ScanTokenInfo* sti) {
+uint64_t CostACScanSIMD(const std::vector<PreparedACBlock>& blocks,
+                        const CandidateScan& scan, size_t restart_interval,
+                        size_t stride) {
+  uint32_t freq[257] = {};
+  uint64_t raw_bits = 0;
+  uint64_t restarts = 0;
+  uint32_t eobrun = 0;
+  size_t pending_ref = 0;
+
+  const auto emit_eobrun = [&]() {
+    if (eobrun > 0) {
+      int nbits = jpegli::FloorLog2Nonzero<uint32_t>(eobrun);
+      freq[nbits << 4] += 1;
+      raw_bits += static_cast<uint64_t>(nbits) + pending_ref;
+      eobrun = 0;
+      pending_ref = 0;
+    }
+  };
+
+  const uint64_t band =
+      (~uint64_t{0} << scan.ss) & (~uint64_t{0} >> (63 - scan.se));
+  const bool is_refine = (scan.ah > 0);
+  const size_t nblocks = blocks.size();
+
+  for (size_t b = 0; b < nblocks; ++b) {
+    if (restart_interval > 0 && b > 0 && (b % restart_interval) == 0) {
+      emit_eobrun();
+      ++restarts;
+    }
+    const PreparedACBlock& blk = blocks[b];
+    uint64_t nz = blk.nonzero[scan.al] & band;
+    int next = scan.ss;
+    if (!is_refine) {
+      uint32_t zrl = 0;
+      uint64_t rbits = 0;
+      while (nz != 0) {
+        int k = TrailingZeros64SIMD(nz);
+        nz &= nz - 1;
+        int run = k - next;
+        emit_eobrun();
+        zrl += static_cast<uint32_t>(run >> 4);
+        int size = blk.size_at(k) - scan.al;
+        freq[((run & 15) << 4) + size] += 1;
+        rbits += static_cast<uint64_t>(size);
+        next = k + 1;
+      }
+      freq[0xF0] += zrl;
+      raw_bits += rbits;
+      if (next <= scan.se) {
+        ++eobrun;
+        if (eobrun == 0x7FFF) emit_eobrun();
+      }
+    } else {
+      uint64_t newer = nz & ~blk.nonzero[scan.al + 1];
+      uint64_t older = nz & ~newer;
+      uint64_t waiting = older;
+      if (newer != 0) {
+        emit_eobrun();
+        int eob = 63 - LeadingZeros64SIMD(newer);
+        uint64_t sent = older & (~uint64_t{0} >> (63 - eob));
+        waiting &= ~sent;
+        raw_bits +=
+            static_cast<uint64_t>(PopCount64SIMD(newer) + PopCount64SIMD(sent));
+        uint32_t zrl = 0;
+        uint64_t rest = newer;
+        while (rest != 0) {
+          int k = TrailingZeros64SIMD(rest);
+          rest &= rest - 1;
+          uint64_t between = (~uint64_t{0} << next) & ~(~uint64_t{0} << k);
+          int zeros = k - next - PopCount64SIMD(older & between);
+          zrl += static_cast<uint32_t>(zeros >> 4);
+          freq[((zeros & 15) << 4) + 1] += 1;
+          next = k + 1;
+        }
+        freq[0xF0] += zrl;
+      }
+      if ((newer & (uint64_t{1} << scan.se)) == 0) {
+        ++eobrun;
+        pending_ref += static_cast<size_t>(PopCount64SIMD(waiting));
+        if (eobrun == 0x7FFF || pending_ref > 65000) emit_eobrun();
+      }
+    }
+  }
+  emit_eobrun();
+  return FinalizeACScanCostShared(freq, raw_bits, restarts, stride);
+}
+
+void CountEobRuns64SIMD(const std::vector<uint64_t>& masks,
+                        const CandidateScan& scan, size_t interval,
+                        uint32_t runs[15]) {
+  memset(runs, 0, 15 * sizeof(uint32_t));
+  const uint64_t band =
+      (~uint64_t{0} << scan.ss) & (~uint64_t{0} >> (63 - scan.se));
+  const int se = scan.se;
+  const uint64_t se_bit = uint64_t{1} << se;
+  const size_t n = masks.size();
+  const HWY_CAPPED(uint64_t, 4) d64;
+  const size_t N64 = Lanes(d64);
+  const auto vband = Set(d64, band);
+  const auto vse = Set(d64, se_bit);
+  const auto vzero = Zero(d64);
+
+  for (size_t r_start = 0; r_start < n; r_start += interval) {
+    const size_t r_end = std::min(r_start + interval, n);
+    uint32_t eobrun = 0;
+    for (size_t w_start = r_start; w_start < r_end; w_start += 64) {
+      const size_t w_len = std::min<size_t>(64, r_end - w_start);
+      uint64_t nonzero = 0;
+      uint64_t eob = 0;
+      size_t i = 0;
+      for (; i + N64 <= w_len; i += N64) {
+        const auto m = LoadU(d64, masks.data() + w_start + i);
+        nonzero |= BitsFromMask(d64, Ne(And(m, vband), vzero)) << i;
+        eob |= BitsFromMask(d64, Eq(And(m, vse), vzero)) << i;
+      }
+      for (; i < w_len; ++i) {
+        const uint64_t m = masks[w_start + i];
+        nonzero |= static_cast<uint64_t>((m & band) != 0) << i;
+        eob |= ((~m >> se) & uint64_t{1}) << i;
+      }
+      if (nonzero == 0) {
+        eobrun += static_cast<uint32_t>(w_len);
+        if (eobrun >= 0x7FFF) {
+          ++runs[14];
+          eobrun -= 0x7FFF;
+        }
+        continue;
+      }
+      const uint32_t first = static_cast<uint32_t>(TrailingZeros64SIMD(nonzero));
+      eobrun += first;
+      if (eobrun >= 0x7FFF) {
+        ++runs[14];
+        eobrun -= 0x7FFF;
+      }
+      if (eobrun > 0) {
+        ++runs[jpegli::FloorLog2Nonzero<uint32_t>(eobrun)];
+      }
+      runs[0] += static_cast<uint32_t>(
+          PopCount64SIMD(nonzero & (nonzero << 1) & (eob << 1)));
+      uint64_t gaps = nonzero & ~(nonzero << 1) & ~(uint64_t{1} << first);
+      while (gaps != 0) {
+        const uint32_t gi = static_cast<uint32_t>(TrailingZeros64SIMD(gaps));
+        gaps &= gaps - 1;
+        const uint32_t prev = static_cast<uint32_t>(
+            63 - LeadingZeros64SIMD(nonzero & ((uint64_t{1} << gi) - 1)));
+        const uint32_t run =
+            gi - prev - 1 + static_cast<uint32_t>((eob >> prev) & 1);
+        ++runs[jpegli::FloorLog2Nonzero<uint32_t>(run)];
+      }
+      const uint32_t last =
+          static_cast<uint32_t>(63 - LeadingZeros64SIMD(nonzero));
+      eobrun = static_cast<uint32_t>(w_len) - 1 - last +
+               static_cast<uint32_t>((eob >> last) & 1);
+    }
+    if (eobrun > 0) {
+      ++runs[jpegli::FloorLog2Nonzero<uint32_t>(eobrun)];
+    }
+  }
+}
+
+void CostFirstACScansSinglePassSIMD(const std::vector<PreparedACBlock>& blocks,
+                                    const std::vector<CandidateScan>& scans,
+                                    size_t restart_interval, size_t stride,
+                                    std::vector<uint64_t>* out_costs) {
+  out_costs->resize(scans.size());
+  if (scans.empty()) return;
+  const uint8_t al = scans[0].al;
+
+  std::vector<int> cuts = {1, 64};
+  std::vector<int> starts;
+  cuts.reserve(scans.size() * 2 + 2);
+  starts.reserve(scans.size());
+  for (const auto& sc : scans) {
+    cuts.push_back(sc.ss);
+    cuts.push_back(sc.se + 1);
+    starts.push_back(sc.ss);
+  }
+  std::sort(cuts.begin(), cuts.end());
+  cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+  std::sort(starts.begin(), starts.end());
+  starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+
+  const size_t segments = cuts.size() - 1;
+  size_t segment_of[64] = {};
+  for (size_t seg = 0; seg < segments; ++seg) {
+    for (int k = cuts[seg]; k < cuts[seg + 1]; ++k) {
+      segment_of[k] = seg;
+    }
+  }
+
+  std::vector<uint32_t> pairs(segments * segments * 256, 0);
+  static constexpr size_t kSizes = 16;
+  static constexpr size_t kFirstSlots = 65 * kSizes;
+  std::vector<uint32_t> firsts(starts.size() * kFirstSlots, 0);
+
+  const size_t nblocks = blocks.size();
+  std::vector<uint64_t> masks(nblocks);
+  for (size_t b = 0; b < nblocks; ++b) {
+    const PreparedACBlock& blk = blocks[b];
+    const uint64_t nonzero = blk.nonzero[al] & ~uint64_t{1};
+    masks[b] = nonzero;
+
+    for (size_t si = 0; si < starts.size(); ++si) {
+      const uint64_t from = nonzero & (~uint64_t{0} << starts[si]);
+      const size_t k = from ? static_cast<size_t>(TrailingZeros64SIMD(from)) : 64;
+      const size_t sz =
+          from ? static_cast<size_t>(blk.size_at(static_cast<int>(k)) - al) : 0;
+      firsts[si * kFirstSlots + k * kSizes + sz] += 1;
+    }
+
+    uint64_t rest = nonzero;
+    if (rest != 0) {
+      int prev = TrailingZeros64SIMD(rest);
+      size_t row = segment_of[prev] * segments;
+      rest &= rest - 1;
+      while (rest != 0) {
+        const int k = TrailingZeros64SIMD(rest);
+        rest &= rest - 1;
+        const int run = k - prev - 1;
+        const size_t cls = row + segment_of[k];
+        const int sz = blk.size_at(k) - al;
+        const uint8_t sym = static_cast<uint8_t>(((run & 15) << 4) + sz);
+        if (run > 15) {
+          pairs[cls * 256 + 0xF0] += static_cast<uint32_t>(run >> 4);
+        }
+        pairs[cls * 256 + sym] += 1;
+        prev = k;
+        row = segment_of[k] * segments;
+      }
+    }
+  }
+
+  const size_t interval =
+      restart_interval > 0 ? restart_interval : std::max<size_t>(nblocks, 1);
+  const uint64_t restarts =
+      nblocks > 0 ? static_cast<uint64_t>(DivCeil(nblocks, interval) - 1) : 0;
+
+  for (size_t idx = 0; idx < scans.size(); ++idx) {
+    const CandidateScan& sc = scans[idx];
+    uint32_t freq[257] = {};
+    uint64_t raw_bits = 0;
+
+    const size_t start_idx = static_cast<size_t>(
+        std::lower_bound(starts.begin(), starts.end(), static_cast<int>(sc.ss)) -
+        starts.begin());
+    const uint32_t* first = &firsts[start_idx * kFirstSlots];
+    for (int k = sc.ss; k <= sc.se; ++k) {
+      const int run = k - sc.ss;
+      const uint32_t* row = &first[static_cast<size_t>(k) * kSizes];
+      for (size_t sz = 1; sz < kSizes; ++sz) {
+        const uint32_t count = row[sz];
+        if (count > 0) {
+          const uint8_t sym = static_cast<uint8_t>(((run & 15) << 4) + sz);
+          freq[sym] += count;
+          if (run > 15) {
+            freq[0xF0] += static_cast<uint32_t>(run >> 4) * count;
+          }
+          raw_bits += static_cast<uint64_t>(sz) * count;
+        }
+      }
+    }
+
+    uint32_t runs[15];
+    CountEobRuns64SIMD(masks, sc, interval, runs);
+    for (int nbits = 0; nbits < 15; ++nbits) {
+      if (runs[nbits] > 0) {
+        freq[nbits << 4] += runs[nbits];
+        raw_bits += static_cast<uint64_t>(nbits) * runs[nbits];
+      }
+    }
+
+    const size_t first_seg = segment_of[sc.ss];
+    const size_t last_seg = segment_of[sc.se];
+    for (size_t earlier = first_seg; earlier <= last_seg; ++earlier) {
+      for (size_t later = earlier; later <= last_seg; ++later) {
+        const uint32_t* p = &pairs[(earlier * segments + later) * 256];
+        for (int s = 0; s < 256; ++s) {
+          const uint32_t count = p[s];
+          if (count > 0) {
+            freq[s] += count;
+            raw_bits +=
+                static_cast<uint64_t>(count) * static_cast<uint64_t>(s & 15);
+          }
+        }
+      }
+    }
+
+    (*out_costs)[idx] =
+        FinalizeACScanCostShared(freq, raw_bits, restarts, stride);
+  }
+}
+
+void TokenizeACProgressiveScanSIMD(j_compress_ptr cinfo, int scan_index,
+                                   int context, ScanTokenInfo* sti) {
   jpeg_comp_master* m = cinfo->master;
   const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
   const int comp_idx = scan_info->component_index[0];
@@ -179,6 +492,7 @@ void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
   const int Al = scan_info->Al;
   const int Ss = scan_info->Ss;
   const int Se = scan_info->Se;
+  const uint64_t band = (~uint64_t{0} << Ss) & (~uint64_t{0} >> (63 - Se));
   const size_t restart_interval = sti->restart_interval;
   int restarts_to_go = restart_interval;
   size_t num_blocks =
@@ -200,9 +514,6 @@ void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
     JBLOCKARRAY blocks = (*cinfo->mem->access_virt_barray)(
         reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx], by,
         1, FALSE);
-    // Each coefficient can appear in at most one token, but we have to reserve
-    // one extra EOBrun token that was rolled over from the previous block-row
-    // and has to be flushed at the end.
     int max_tokens_per_row = 1 + comp->width_in_blocks * (Se - Ss + 1);
     if (ta->num_tokens + max_tokens_per_row > m->num_tokens) {
       if (ta->tokens) {
@@ -226,16 +537,14 @@ void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
       }
       const coeff_t* block = &blocks[0][bx][0];
       uint64_t nz_any = 0, nz_cur = 0;
-      HWY_DYNAMIC_DISPATCH(ComputeACMasksSIMD)(block, Al, &nz_any, &nz_cur);
-      const uint64_t band =
-          (~uint64_t{0} << Ss) & (~uint64_t{0} >> (63 - Se));
+      ComputeACMasksSIMD(block, Al, &nz_any, &nz_cur);
       uint64_t nz = nz_cur & band;
       int num_future_nzeros =
-          (Al > 0) ? PopCount64Fast((nz_any & ~nz_cur) & band) : 0;
+          (Al > 0) ? PopCount64SIMD((nz_any & ~nz_cur) & band) : 0;
       int num_nzeros = 0;
       int next_k = Ss;
       while (nz != 0) {
-        int k = TrailingZeros64Fast(nz);
+        int k = TrailingZeros64SIMD(nz);
         nz &= nz - 1;
         int r = k - next_k;
         coeff_t temp = block[k];
@@ -277,8 +586,8 @@ void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
   sti->restarts[restart_idx++] = m->total_num_tokens + ta->num_tokens;
 }
 
-void TokenizeACRefinementScan(j_compress_ptr cinfo, int scan_index,
-                              ScanTokenInfo* sti) {
+void TokenizeACRefinementScanSIMD(j_compress_ptr cinfo, int scan_index,
+                                  ScanTokenInfo* sti) {
   jpeg_comp_master* m = cinfo->master;
   const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
   const int comp_idx = scan_info->component_index[0];
@@ -286,6 +595,7 @@ void TokenizeACRefinementScan(j_compress_ptr cinfo, int scan_index,
   const int Al = scan_info->Al;
   const int Ss = scan_info->Ss;
   const int Se = scan_info->Se;
+  const uint64_t band = (~uint64_t{0} << Ss) & (~uint64_t{0} >> (63 - Se));
   const size_t restart_interval = sti->restart_interval;
   int restarts_to_go = restart_interval;
   RefToken token;
@@ -317,9 +627,7 @@ void TokenizeACRefinementScan(j_compress_ptr cinfo, int scan_index,
       }
       const coeff_t* block = &blocks[0][bx][0];
       uint64_t nz_any = 0, nz_cur = 0;
-      HWY_DYNAMIC_DISPATCH(ComputeACMasksSIMD)(block, Al, &nz_any, &nz_cur);
-      const uint64_t band =
-          (~uint64_t{0} << Ss) & (~uint64_t{0} >> (63 - Se));
+      ComputeACMasksSIMD(block, Al, &nz_any, &nz_cur);
       uint64_t nz = nz_cur & band;
       int num_eob_refinement_bits = 0;
       int num_refinement_bits = 0;
@@ -327,7 +635,7 @@ void TokenizeACRefinementScan(j_compress_ptr cinfo, int scan_index,
       int r = 0;
       int next_k = Ss;
       while (nz != 0) {
-        int k = TrailingZeros64Fast(nz);
+        int k = TrailingZeros64SIMD(nz);
         nz &= nz - 1;
         r += k - next_k;
         next_k = k + 1;
@@ -396,6 +704,92 @@ void TokenizeACRefinementScan(j_compress_ptr cinfo, int scan_index,
   sti->restarts[restart_idx++] = sti->num_tokens;
   m->next_refinement_token = next_token;
   m->next_refinement_bit = next_ref_bit;
+}
+
+// NOLINTNEXTLINE(google-readability-namespace-comments)
+}  // namespace HWY_NAMESPACE
+}  // namespace jpegli
+HWY_AFTER_NAMESPACE();
+
+#if HWY_ONCE
+namespace jpegli {
+
+size_t MaxNumTokensPerMCURow(j_compress_ptr cinfo) {
+  int MCUs_per_row = DivCeil(cinfo->image_width, 8 * cinfo->max_h_samp_factor);
+  size_t blocks_per_mcu = 0;
+  for (int c = 0; c < cinfo->num_components; ++c) {
+    jpeg_component_info* comp = &cinfo->comp_info[c];
+    blocks_per_mcu +=
+        static_cast<size_t>(comp->h_samp_factor) * comp->v_samp_factor;
+  }
+  return kDCTBlockSize * blocks_per_mcu * MCUs_per_row;
+}
+
+size_t EstimateNumTokens(j_compress_ptr cinfo, size_t mcu_y, size_t ysize_mcus,
+                         size_t num_tokens, size_t max_per_row) {
+  size_t estimate;
+  if (mcu_y == 0) {
+    estimate = 4 * max_per_row;
+  } else {
+    estimate = (4 * ysize_mcus * num_tokens) / (3 * mcu_y);
+  }
+  size_t mcus_left = ysize_mcus - mcu_y;
+  return std::min(mcus_left * max_per_row,
+                  std::max(max_per_row, estimate > num_tokens ? estimate - num_tokens : max_per_row));
+}
+
+namespace {
+HWY_EXPORT(ComputeTokensSequential);
+HWY_EXPORT(TokenizeACProgressiveScanSIMD);
+HWY_EXPORT(TokenizeACRefinementScanSIMD);
+HWY_EXPORT(PrepareACSampleSIMD);
+HWY_EXPORT(CostACScanSIMD);
+HWY_EXPORT(CostFirstACScansSinglePassSIMD);
+
+inline int TrailingZeros64Fast(uint64_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  unsigned long idx;
+  _BitScanForward64(&idx, v);
+  return static_cast<int>(idx);
+#else
+  return __builtin_ctzll(v);
+#endif
+}
+
+inline int PopCount64Fast(uint64_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  return static_cast<int>(__popcnt64(v));
+#else
+  return __builtin_popcountll(v);
+#endif
+}
+
+void TokenizeProgressiveDC(const coeff_t* coeffs, int context, int Al,
+                           coeff_t* last_dc_coeff, Token** next_token) {
+  coeff_t temp2;
+  coeff_t temp;
+  temp2 = coeffs[0] >> Al;
+  temp = temp2 - *last_dc_coeff;
+  *last_dc_coeff = temp2;
+  temp2 = temp;
+  if (temp < 0) {
+    temp = -temp;
+    temp2--;
+  }
+  int nbits = (temp == 0) ? 0 : (jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1);
+  int bits = temp2 & ((1 << nbits) - 1);
+  *(*next_token)++ = Token(context, nbits, bits);
+}
+
+void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
+                               int context, ScanTokenInfo* sti) {
+  HWY_DYNAMIC_DISPATCH(TokenizeACProgressiveScanSIMD)(cinfo, scan_index,
+                                                      context, sti);
+}
+
+void TokenizeACRefinementScan(j_compress_ptr cinfo, int scan_index,
+                              ScanTokenInfo* sti) {
+  HWY_DYNAMIC_DISPATCH(TokenizeACRefinementScanSIMD)(cinfo, scan_index, sti);
 }
 
 void TokenizeScan(j_compress_ptr cinfo, size_t scan_index, int ac_ctx_offset,
@@ -929,381 +1323,6 @@ void InitEntropyCoder(j_compress_ptr cinfo) {
 
 namespace {
 
-struct CandidateScan {
-  uint8_t ss;
-  uint8_t se;
-  uint8_t ah;
-  uint8_t al;
-  bool operator==(const CandidateScan& o) const {
-    return ss == o.ss && se == o.se && ah == o.ah && al == o.al;
-  }
-};
-
-struct PreparedACBlock {
-  uint64_t nonzero[4];  // AC bitmask (bit 0 clear) for al = 0..3
-  uint8_t sizes[32];    // 4-bit packed bit-lengths (2 positions per byte) -> 64 bytes total
-  inline uint8_t size_at(int k) const {
-    return (sizes[k >> 1] >> ((k & 1) << 2)) & 0xF;
-  }
-  inline void set_size(int k, uint8_t sz) {
-    sizes[k >> 1] |= static_cast<uint8_t>((sz & 0xF) << ((k & 1) << 2));
-  }
-};
-
-inline int TrailingZeros64(uint64_t v) {
-#if defined(_MSC_VER) && !defined(__clang__)
-  unsigned long idx;
-  _BitScanForward64(&idx, v);
-  return static_cast<int>(idx);
-#else
-  return __builtin_ctzll(v);
-#endif
-}
-
-inline int LeadingZeros64(uint64_t v) {
-#if defined(_MSC_VER) && !defined(__clang__)
-  unsigned long idx;
-  _BitScanReverse64(&idx, v);
-  return 63 - static_cast<int>(idx);
-#else
-  return __builtin_clzll(v);
-#endif
-}
-
-inline int PopCount64(uint64_t v) {
-#if defined(_MSC_VER) && !defined(__clang__)
-  return static_cast<int>(__popcnt64(v));
-#else
-  return __builtin_popcountll(v);
-#endif
-}
-
-uint64_t CostACScan(const std::vector<PreparedACBlock>& blocks,
-                    const CandidateScan& scan, size_t restart_interval,
-                    size_t stride) {
-  uint32_t freq[257] = {};
-  freq[256] = 1;  // Sentinel for all-1s code
-  uint64_t raw_bits = 0;
-  uint64_t restarts = 0;
-  uint32_t eobrun = 0;
-  size_t pending_ref = 0;
-
-  const auto emit_eobrun = [&]() {
-    if (eobrun > 0) {
-      int nbits = jpegli::FloorLog2Nonzero<uint32_t>(eobrun);
-      freq[nbits << 4] += 1;
-      raw_bits += static_cast<uint64_t>(nbits) + pending_ref;
-      eobrun = 0;
-      pending_ref = 0;
-    }
-  };
-
-  const uint64_t band = (~uint64_t{0} << scan.ss) & (~uint64_t{0} >> (63 - scan.se));
-  const bool is_refine = (scan.ah > 0);
-  const size_t nblocks = blocks.size();
-
-  for (size_t b = 0; b < nblocks; ++b) {
-    if (restart_interval > 0 && b > 0 && (b % restart_interval) == 0) {
-      emit_eobrun();
-      ++restarts;
-    }
-    const PreparedACBlock& blk = blocks[b];
-    uint64_t nz = blk.nonzero[scan.al] & band;
-    int next = scan.ss;
-    if (!is_refine) {
-      uint32_t zrl = 0;
-      uint64_t rbits = 0;
-      while (nz != 0) {
-        int k = TrailingZeros64(nz);
-        nz &= nz - 1;
-        int run = k - next;
-        emit_eobrun();
-        zrl += static_cast<uint32_t>(run >> 4);
-        int size = blk.size_at(k) - scan.al;
-        freq[((run & 15) << 4) + size] += 1;
-        rbits += static_cast<uint64_t>(size);
-        next = k + 1;
-      }
-      freq[0xF0] += zrl;
-      raw_bits += rbits;
-      if (next <= scan.se) {
-        ++eobrun;
-        if (eobrun == 0x7FFF) emit_eobrun();
-      }
-    } else {
-      uint64_t newer = nz & ~blk.nonzero[scan.al + 1];
-      uint64_t older = nz & ~newer;
-      uint64_t waiting = older;
-      if (newer != 0) {
-        emit_eobrun();
-        int eob = 63 - LeadingZeros64(newer);
-        uint64_t sent = older & (~uint64_t{0} >> (63 - eob));
-        waiting &= ~sent;
-        raw_bits += static_cast<uint64_t>(PopCount64(newer) + PopCount64(sent));
-        uint32_t zrl = 0;
-        uint64_t rest = newer;
-        while (rest != 0) {
-          int k = TrailingZeros64(rest);
-          rest &= rest - 1;
-          uint64_t between = (~uint64_t{0} << next) & ~(~uint64_t{0} << k);
-          int zeros = k - next - PopCount64(older & between);
-          zrl += static_cast<uint32_t>(zeros >> 4);
-          freq[((zeros & 15) << 4) + 1] += 1;
-          next = k + 1;
-        }
-        freq[0xF0] += zrl;
-      }
-      if ((newer & (uint64_t{1} << scan.se)) == 0) {
-        ++eobrun;
-        pending_ref += static_cast<size_t>(PopCount64(waiting));
-        if (eobrun == 0x7FFF || pending_ref > 65000) emit_eobrun();
-      }
-    }
-  }
-  emit_eobrun();
-
-  uint8_t depth[257] = {};
-  uint32_t sym_count = 0;
-  for (int s = 0; s < 256; ++s) {
-    if (freq[s] > 0) ++sym_count;
-  }
-  if (sym_count == 0) {
-    freq[0] = 1;
-    sym_count = 1;
-  }
-  CreateHuffmanTree(freq, 257, kJpegHuffmanMaxBitLength, depth);
-
-  uint64_t huff_bits = 0;
-  for (int s = 0; s < 256; ++s) {
-    if (freq[s] > 0) {
-      huff_bits += static_cast<uint64_t>(freq[s]) * depth[s];
-    }
-  }
-  // Scale sampled payload bits back by stride; add exact unscaled SOS + DHT header overhead.
-  uint64_t payload_bits = (huff_bits + raw_bits + restarts * 23) * stride + 7;
-  uint64_t header_bits = (10 + 2 + 2 + 1 + 16 + sym_count) * 8;
-  return payload_bits + header_bits;
-}
-
-uint64_t FinalizeACScanCost(uint32_t freq[257], uint64_t raw_bits,
-                            uint64_t restarts, size_t stride) {
-  freq[256] = 1;  // Sentinel for all-1s code
-  uint8_t depth[257] = {};
-  uint32_t sym_count = 0;
-  for (int s = 0; s < 256; ++s) {
-    if (freq[s] > 0) ++sym_count;
-  }
-  if (sym_count == 0) {
-    freq[0] = 1;
-    sym_count = 1;
-  }
-  CreateHuffmanTree(freq, 257, kJpegHuffmanMaxBitLength, depth);
-
-  uint64_t huff_bits = 0;
-  for (int s = 0; s < 256; ++s) {
-    if (freq[s] > 0) {
-      huff_bits += static_cast<uint64_t>(freq[s]) * depth[s];
-    }
-  }
-  uint64_t payload_bits = (huff_bits + raw_bits + restarts * 23) * stride + 7;
-  uint64_t header_bits = (10 + 2 + 2 + 1 + 16 + sym_count) * 8;
-  return payload_bits + header_bits;
-}
-
-// Count EOB runs for a first AC scan 64 blocks at a time via bitsets
-// (ported from jhm17's count_eob_runs).
-void CountEobRuns64(const std::vector<uint64_t>& masks,
-                    const CandidateScan& scan, size_t interval,
-                    uint32_t runs[15]) {
-  memset(runs, 0, 15 * sizeof(uint32_t));
-  const uint64_t band =
-      (~uint64_t{0} << scan.ss) & (~uint64_t{0} >> (63 - scan.se));
-  const int se = scan.se;
-  const size_t n = masks.size();
-  for (size_t r_start = 0; r_start < n; r_start += interval) {
-    const size_t r_end = std::min(r_start + interval, n);
-    uint32_t eobrun = 0;
-    for (size_t w_start = r_start; w_start < r_end; w_start += 64) {
-      const size_t w_len = std::min<size_t>(64, r_end - w_start);
-      uint64_t nonzero = 0;
-      uint64_t eob = 0;
-      for (size_t i = 0; i < w_len; ++i) {
-        const uint64_t m = masks[w_start + i];
-        nonzero |= static_cast<uint64_t>((m & band) != 0) << i;
-        eob |= ((~m >> se) & uint64_t{1}) << i;
-      }
-      if (nonzero == 0) {
-        eobrun += static_cast<uint32_t>(w_len);
-        if (eobrun >= 0x7FFF) {
-          ++runs[14];
-          eobrun -= 0x7FFF;
-        }
-        continue;
-      }
-      const uint32_t first = static_cast<uint32_t>(TrailingZeros64(nonzero));
-      eobrun += first;
-      if (eobrun >= 0x7FFF) {
-        ++runs[14];
-        eobrun -= 0x7FFF;
-      }
-      if (eobrun > 0) {
-        ++runs[jpegli::FloorLog2Nonzero<uint32_t>(eobrun)];
-      }
-      runs[0] +=
-          static_cast<uint32_t>(PopCount64(nonzero & (nonzero << 1) & (eob << 1)));
-      uint64_t gaps = nonzero & ~(nonzero << 1) & ~(uint64_t{1} << first);
-      while (gaps != 0) {
-        const uint32_t i = static_cast<uint32_t>(TrailingZeros64(gaps));
-        gaps &= gaps - 1;
-        const uint32_t prev = static_cast<uint32_t>(
-            63 - LeadingZeros64(nonzero & ((uint64_t{1} << i) - 1)));
-        const uint32_t run =
-            i - prev - 1 + static_cast<uint32_t>((eob >> prev) & 1);
-        ++runs[jpegli::FloorLog2Nonzero<uint32_t>(run)];
-      }
-      const uint32_t last = static_cast<uint32_t>(63 - LeadingZeros64(nonzero));
-      eobrun = static_cast<uint32_t>(w_len) - 1 - last +
-               static_cast<uint32_t>((eob >> last) & 1);
-    }
-    if (eobrun > 0) {
-      ++runs[jpegli::FloorLog2Nonzero<uint32_t>(eobrun)];
-    }
-  }
-}
-
-// Cost all first-AC scans (ah == 0) sharing the same `al` in a single pass
-// over `blocks` via elementary segment-pair histograms + 64-block EOB bitsets
-// (ported from jhm17's count_first_scans). Bit-exact with CostACScan().
-void CostFirstACScansSinglePass(const std::vector<PreparedACBlock>& blocks,
-                                const std::vector<CandidateScan>& scans,
-                                size_t restart_interval, size_t stride,
-                                std::vector<uint64_t>* out_costs) {
-  out_costs->resize(scans.size());
-  if (scans.empty()) return;
-  const uint8_t al = scans[0].al;
-
-  std::vector<int> cuts = {1, 64};
-  std::vector<int> starts;
-  cuts.reserve(scans.size() * 2 + 2);
-  starts.reserve(scans.size());
-  for (const auto& sc : scans) {
-    cuts.push_back(sc.ss);
-    cuts.push_back(sc.se + 1);
-    starts.push_back(sc.ss);
-  }
-  std::sort(cuts.begin(), cuts.end());
-  cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
-  std::sort(starts.begin(), starts.end());
-  starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
-
-  const size_t segments = cuts.size() - 1;
-  size_t segment_of[64] = {};
-  for (size_t seg = 0; seg < segments; ++seg) {
-    for (int k = cuts[seg]; k < cuts[seg + 1]; ++k) {
-      segment_of[k] = seg;
-    }
-  }
-
-  std::vector<uint32_t> pairs(segments * segments * 256, 0);
-  // First-nonzero counts per distinct `ss`: [pos 0..64][size 0..15] (16 slots/pos).
-  static constexpr size_t kSizes = 16;
-  static constexpr size_t kFirstSlots = 65 * kSizes;
-  std::vector<uint32_t> firsts(starts.size() * kFirstSlots, 0);
-
-  const size_t nblocks = blocks.size();
-  std::vector<uint64_t> masks(nblocks);
-  for (size_t b = 0; b < nblocks; ++b) {
-    const PreparedACBlock& blk = blocks[b];
-    const uint64_t nonzero = blk.nonzero[al] & ~uint64_t{1};
-    masks[b] = nonzero;
-
-    for (size_t si = 0; si < starts.size(); ++si) {
-      const uint64_t from = nonzero & (~uint64_t{0} << starts[si]);
-      const size_t k = from ? static_cast<size_t>(TrailingZeros64(from)) : 64;
-      const size_t sz = from ? static_cast<size_t>(blk.size_at(static_cast<int>(k)) - al) : 0;
-      firsts[si * kFirstSlots + k * kSizes + sz] += 1;
-    }
-
-    uint64_t rest = nonzero;
-    if (rest != 0) {
-      int prev = TrailingZeros64(rest);
-      size_t row = segment_of[prev] * segments;
-      rest &= rest - 1;
-      while (rest != 0) {
-        const int k = TrailingZeros64(rest);
-        rest &= rest - 1;
-        const int run = k - prev - 1;
-        const size_t cls = row + segment_of[k];
-        const int sz = blk.size_at(k) - al;
-        const uint8_t sym = static_cast<uint8_t>(((run & 15) << 4) + sz);
-        if (run > 15) {
-          pairs[cls * 256 + 0xF0] += static_cast<uint32_t>(run >> 4);
-        }
-        pairs[cls * 256 + sym] += 1;
-        prev = k;
-        row = segment_of[k] * segments;
-      }
-    }
-  }
-
-  const size_t interval =
-      restart_interval > 0 ? restart_interval : std::max<size_t>(nblocks, 1);
-  const uint64_t restarts =
-      nblocks > 0 ? static_cast<uint64_t>(DivCeil(nblocks, interval) - 1) : 0;
-
-  for (size_t idx = 0; idx < scans.size(); ++idx) {
-    const CandidateScan& sc = scans[idx];
-    uint32_t freq[257] = {};
-    uint64_t raw_bits = 0;
-
-    const size_t start_idx = static_cast<size_t>(
-        std::lower_bound(starts.begin(), starts.end(), static_cast<int>(sc.ss)) -
-        starts.begin());
-    const uint32_t* first = &firsts[start_idx * kFirstSlots];
-    for (int k = sc.ss; k <= sc.se; ++k) {
-      const int run = k - sc.ss;
-      const uint32_t* row = &first[static_cast<size_t>(k) * kSizes];
-      for (size_t sz = 1; sz < kSizes; ++sz) {
-        const uint32_t count = row[sz];
-        if (count > 0) {
-          const uint8_t sym = static_cast<uint8_t>(((run & 15) << 4) + sz);
-          freq[sym] += count;
-          if (run > 15) {
-            freq[0xF0] += static_cast<uint32_t>(run >> 4) * count;
-          }
-          raw_bits += static_cast<uint64_t>(sz) * count;
-        }
-      }
-    }
-
-    uint32_t runs[15];
-    CountEobRuns64(masks, sc, interval, runs);
-    for (int nbits = 0; nbits < 15; ++nbits) {
-      if (runs[nbits] > 0) {
-        freq[nbits << 4] += runs[nbits];
-        raw_bits += static_cast<uint64_t>(nbits) * runs[nbits];
-      }
-    }
-
-    const size_t first_seg = segment_of[sc.ss];
-    const size_t last_seg = segment_of[sc.se];
-    for (size_t earlier = first_seg; earlier <= last_seg; ++earlier) {
-      for (size_t later = earlier; later <= last_seg; ++later) {
-        const uint32_t* p = &pairs[(earlier * segments + later) * 256];
-        for (int s = 0; s < 256; ++s) {
-          const uint32_t count = p[s];
-          if (count > 0) {
-            freq[s] += count;
-            raw_bits += static_cast<uint64_t>(count) * static_cast<uint64_t>(s & 15);
-          }
-        }
-      }
-    }
-
-    (*out_costs)[idx] = FinalizeACScanCost(freq, raw_bits, restarts, stride);
-  }
-}
-
 std::vector<std::vector<CandidateScan>> BuildCandidateACScripts(bool is_luma) {
   std::vector<std::vector<CandidateScan>> scripts;
   auto add_partition = [&](const std::vector<std::pair<uint8_t, uint8_t>>& bands,
@@ -1384,28 +1403,7 @@ void OptimizeProgressiveScanScript(j_compress_ptr cinfo) {
     std::vector<PreparedACBlock> sample;
     sample.reserve(DivCeil(total_blocks, stride));
 
-    size_t idx = 0;
-    for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
-      JBLOCKARRAY blocks = (*cinfo->mem->access_virt_barray)(
-          reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[c], by, 1,
-          FALSE);
-      for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx, ++idx) {
-        if ((idx % stride) != 0) continue;
-        const coeff_t* blk = &blocks[0][bx][0];
-        PreparedACBlock pb = {};
-        HWY_DYNAMIC_DISPATCH(ComputeACMultiMasksSIMD)(blk, pb.nonzero);
-        uint64_t nz = pb.nonzero[0];
-        while (nz != 0) {
-          int k = TrailingZeros64Fast(nz);
-          nz &= nz - 1;
-          int v = blk[k];
-          uint32_t a = static_cast<uint32_t>(v < 0 ? -v : v);
-          pb.set_size(k, static_cast<uint8_t>(
-              jpegli::FloorLog2Nonzero<uint32_t>(a) + 1));
-        }
-        sample.push_back(pb);
-      }
-    }
+    HWY_DYNAMIC_DISPATCH(PrepareACSampleSIMD)(cinfo, c, stride, &sample);
 
     size_t restart_interval = 0;
     if (cinfo->restart_in_rows <= 0) {
@@ -1437,8 +1435,8 @@ void OptimizeProgressiveScanScript(j_compress_ptr cinfo) {
     std::vector<uint64_t> group_costs;
     for (int al = 0; al < 4; ++al) {
       if (first_groups[al].empty()) continue;
-      CostFirstACScansSinglePass(sample, first_groups[al], sampled_restart,
-                                 stride, &group_costs);
+      HWY_DYNAMIC_DISPATCH(CostFirstACScansSinglePassSIMD)(
+          sample, first_groups[al], sampled_restart, stride, &group_costs);
       for (size_t i = 0; i < first_groups[al].size(); ++i) {
         cache.emplace_back(first_groups[al][i], group_costs[i]);
       }
@@ -1447,7 +1445,8 @@ void OptimizeProgressiveScanScript(j_compress_ptr cinfo) {
       for (const auto& entry : cache) {
         if (entry.first == sc) return entry.second;
       }
-      uint64_t cost = CostACScan(sample, sc, sampled_restart, stride);
+      uint64_t cost = HWY_DYNAMIC_DISPATCH(CostACScanSIMD)(
+          sample, sc, sampled_restart, stride);
       cache.emplace_back(sc, cost);
       return cost;
     };
