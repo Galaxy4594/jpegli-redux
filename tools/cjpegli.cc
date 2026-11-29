@@ -309,53 +309,29 @@ int CJpegliMain(int argc, const char* argv[]) {
   {
     float correction = args.color_shift_correction;
     if (correction < 0.0f) {
-      // Auto-detect genuine yellow / low-blue warm pixels where asymmetric
-      // Cb/Cr quantization causes yellow desaturation, rather than matching
-      // generic red/brown/skin pixels.
-      float yellow_pixels = 0.0f;
-      float total_pixels = 0.0f;
-      for (const auto& img : ppf.frames) {
-        if (img.color.format.num_channels < 3 || args.settings.xyb) continue;
-        size_t stride_y = std::max<size_t>(1, img.color.ysize / 128);
-        size_t stride_x = std::max<size_t>(1, img.color.xsize / 128);
-        for (size_t y = 0; y < img.color.ysize; y += stride_y) {
-          for (size_t x = 0; x < img.color.xsize; x += stride_x) {
-            float r = img.color.GetPixelValue(y, x, 0);
-            float g = img.color.GetPixelValue(y, x, 1);
-            float b = img.color.GetPixelValue(y, x, 2);
-            float rg_min = std::min(r, g);
-            if (r > 0.25f && (rg_min - b) > 0.15f &&
-                std::abs(r - g) < 0.30f) {
-              yellow_pixels += 1.0f;
-            }
-            total_pixels += 1.0f;
-          }
-        }
-      }
-      if (total_pixels > 0.0f) {
-        float ratio = yellow_pixels / total_pixels;
-        correction = std::max(0.0f, std::min(1.0f, (ratio - 0.01f) * 4.0f));
-      } else {
+      if (args.settings.xyb) {
         correction = 0.0f;
-      }
-      // In 4:4:4, Cb has 4x as many blocks as 4:2:0; cap auto correction so
-      // over-funding Cb does not steal bitrate from Luma and Cr.
-      const bool is_explicit_420 =
-          (args.settings.chroma_subsampling == "420" ||
-           args.settings.chroma_subsampling == "422" ||
-           args.settings.chroma_subsampling == "440");
-      const bool is_explicit_444 = (args.settings.chroma_subsampling == "444");
-      const float est_dist =
-          cmdline.GetOption(args.opt_quality_id)->matched()
-              ? jpegli_quality_to_distance(args.quality)
-              : args.settings.distance;
-      const bool will_be_444 =
-          is_explicit_444 || (!is_explicit_420 && est_dist < 1.9f);
-      if (will_be_444) {
-        correction = std::min(correction, 0.45f);
+      } else {
+        const bool is_explicit_420 =
+            (args.settings.chroma_subsampling == "420" ||
+             args.settings.chroma_subsampling == "422" ||
+             args.settings.chroma_subsampling == "440");
+        const bool is_explicit_444 =
+            (args.settings.chroma_subsampling == "444");
+        const float est_dist =
+            cmdline.GetOption(args.opt_quality_id)->matched()
+                ? jpegli_quality_to_distance(args.quality)
+                : args.settings.distance;
+        const bool will_be_444 =
+            is_explicit_444 || (!is_explicit_420 && est_dist < 1.9f);
+        correction = jpegli::extras::DetectColorShiftCorrection(
+            ppf, will_be_444, args.settings.use_sharpyuv);
       }
     } else {
       correction = std::min(1.0f, std::max(0.0f, correction));
+      if (correction >= 0.95f) {
+        correction = 1.0f;
+      }
     }
     args.settings.color_shift_correction = correction;
     if (!args.quiet && correction > 0.0f) {

@@ -1480,6 +1480,10 @@ void jpegli_destroy_compress(j_compress_ptr cinfo) {
 
 void jpegli_set_color_shift_correction(j_compress_ptr cinfo, float factor) {
   CheckState(cinfo, jpegli::kEncStart);
+  factor = std::max(0.0f, std::min(1.0f, factor));
+  if (factor >= 0.95f) {
+    factor = 1.0f;
+  }
   cinfo->master->color_shift_correction = factor;
 }
 

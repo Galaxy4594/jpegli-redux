@@ -358,6 +358,197 @@ float DetectSaturatedRedChromaScale(const PackedPixelFile& ppf) {
   return 1.0f;
 }
 
+float DetectColorShiftCorrection(const PackedPixelFile& ppf, bool is_444,
+                                 bool use_sharpyuv) {
+  auto is_yellow_pixel = [](float r, float g, float b) -> bool {
+    float rg_min = std::min(r, g);
+    return r > 0.25f && (rg_min - b) > 0.15f && std::abs(r - g) < 0.30f;
+  };
+  // Saturated yellow / warm-gold highlights that visibly desaturate to white
+  // when thin 1-2px strands are quantized with Cb's coarser AC table (both in
+  // 4:4:4 and after 4:2:0 box downsampling).
+  auto is_sat_yellow_pixel = [](float r, float g, float b) -> bool {
+    float rg_min = std::min(r, g);
+    return r > 0.35f && (rg_min - b) > 0.22f && std::abs(r - g) < 0.35f;
+  };
+  auto rgb_to_cb = [](float r, float g, float b) -> float {
+    return -0.168736f * r - 0.331264f * g + 0.5f * b;
+  };
+  auto rgb_to_cr = [](float r, float g, float b) -> float {
+    return 0.5f * r - 0.418688f * g - 0.081312f * b;
+  };
+
+  // Global yellow pixel fraction (baseline rule for all modes).
+  float yellow_pixels = 0.0f;
+  float total_pixels = 0.0f;
+  for (const auto& frame : ppf.frames) {
+    const PackedImage& img = frame.color;
+    if (img.format.num_channels < 3) continue;
+    size_t stride_y = std::max<size_t>(1, img.ysize / 128);
+    size_t stride_x = std::max<size_t>(1, img.xsize / 128);
+    for (size_t y = 0; y < img.ysize; y += stride_y) {
+      for (size_t x = 0; x < img.xsize; x += stride_x) {
+        float r = img.GetPixelValue(y, x, 0);
+        float g = img.GetPixelValue(y, x, 1);
+        float b = img.GetPixelValue(y, x, 2);
+        if (is_yellow_pixel(r, g, b)) {
+          yellow_pixels += 1.0f;
+        }
+        total_pixels += 1.0f;
+      }
+    }
+  }
+  float global_csc = 0.0f;
+  if (total_pixels > 0.0f) {
+    float ratio = yellow_pixels / total_pixels;
+    global_csc = std::max(0.0f, std::min(1.0f, (ratio - 0.01f) * 4.0f));
+  }
+  if (is_444) {
+    // Cap flat/global yellow boost in 4:4:4 so large smooth yellow areas do
+    // not over-allocate Cb blocks; thin HF yellow and vivid HF Cb below can
+    // still raise protection up to 1.0.
+    global_csc = std::min(global_csc, 0.45f);
+  }
+  if (use_sharpyuv && !is_444) {
+    return (global_csc >= 0.95f) ? 1.0f : global_csc;
+  }
+
+  // Detect thin 1-2px saturated yellow strands/highlights and vivid
+  // negative-Cb (yellow/green/cyan) HF edges where Cb's 1.5-3x coarser AC
+  // quant matrix bleaches fine chroma detail to white/gray. Applies to both
+  // 4:4:4 and non-sharp_yuv subsampled modes.
+  uint64_t thin_yellow_cells = 0;
+  uint64_t neg_cb_hf_cells = 0;
+  uint64_t all_cb_hf_cells = 0;
+  uint64_t total_cells = 0;
+  std::vector<float> cb_cur;
+  std::vector<float> cb_next;
+  std::vector<float> cr_cur;
+  std::vector<float> cr_next;
+  std::vector<float> cb_min_cur;
+  std::vector<float> spread_cur;
+  std::vector<uint8_t> sat_y_cnt_cur;
+  for (const auto& frame : ppf.frames) {
+    const PackedImage& img = frame.color;
+    if (img.format.num_channels < 3 || img.xsize < 2 || img.ysize < 2) continue;
+    const size_t cw = img.xsize / 2;
+    const size_t ch = img.ysize / 2;
+    const size_t row_stride = std::max<size_t>(1, ch / 128);
+    cb_cur.resize(cw);
+    cb_next.resize(cw);
+    cr_cur.resize(cw);
+    cr_next.resize(cw);
+    cb_min_cur.resize(cw);
+    spread_cur.resize(cw);
+    sat_y_cnt_cur.resize(cw);
+
+    auto scan_cell_row = [&](size_t cy, float* cb_out, float* cr_out,
+                             float* cb_min_out, float* sp_out,
+                             uint8_t* y_cnt_out) {
+      const size_t y0 = 2 * cy;
+      const size_t y1 = y0 + 1;
+      for (size_t cx = 0; cx < cw; ++cx) {
+        const size_t x0 = 2 * cx;
+        const size_t x1 = x0 + 1;
+        float r00 = img.GetPixelValue(y0, x0, 0);
+        float g00 = img.GetPixelValue(y0, x0, 1);
+        float b00 = img.GetPixelValue(y0, x0, 2);
+        float r01 = img.GetPixelValue(y0, x1, 0);
+        float g01 = img.GetPixelValue(y0, x1, 1);
+        float b01 = img.GetPixelValue(y0, x1, 2);
+        float r10 = img.GetPixelValue(y1, x0, 0);
+        float g10 = img.GetPixelValue(y1, x0, 1);
+        float b10 = img.GetPixelValue(y1, x0, 2);
+        float r11 = img.GetPixelValue(y1, x1, 0);
+        float g11 = img.GetPixelValue(y1, x1, 1);
+        float b11 = img.GetPixelValue(y1, x1, 2);
+        float cb00 = rgb_to_cb(r00, g00, b00);
+        float cb01 = rgb_to_cb(r01, g01, b01);
+        float cb10 = rgb_to_cb(r10, g10, b10);
+        float cb11 = rgb_to_cb(r11, g11, b11);
+        cb_out[cx] = 0.25f * (cb00 + cb01 + cb10 + cb11);
+        float cr00 = rgb_to_cr(r00, g00, b00);
+        float cr01 = rgb_to_cr(r01, g01, b01);
+        float cr10 = rgb_to_cr(r10, g10, b10);
+        float cr11 = rgb_to_cr(r11, g11, b11);
+        cr_out[cx] = 0.25f * (cr00 + cr01 + cr10 + cr11);
+        if (cb_min_out || sp_out) {
+          float mn = std::min(std::min(cb00, cb01), std::min(cb10, cb11));
+          float mx = std::max(std::max(cb00, cb01), std::max(cb10, cb11));
+          if (cb_min_out) cb_min_out[cx] = mn;
+          if (sp_out) sp_out[cx] = mx - mn;
+        }
+        if (y_cnt_out) {
+          uint8_t cnt = (is_sat_yellow_pixel(r00, g00, b00) ? 1 : 0) +
+                        (is_sat_yellow_pixel(r01, g01, b01) ? 1 : 0) +
+                        (is_sat_yellow_pixel(r10, g10, b10) ? 1 : 0) +
+                        (is_sat_yellow_pixel(r11, g11, b11) ? 1 : 0);
+          y_cnt_out[cx] = cnt;
+        }
+      }
+    };
+
+    for (size_t cy = 0; cy < ch; cy += row_stride) {
+      scan_cell_row(cy, cb_cur.data(), cr_cur.data(), cb_min_cur.data(),
+                    spread_cur.data(), sat_y_cnt_cur.data());
+      const bool has_next = (cy + 1 < ch);
+      if (has_next) {
+        scan_cell_row(cy + 1, cb_next.data(), cr_next.data(), nullptr, nullptr,
+                      nullptr);
+      }
+      for (size_t cx = 0; cx < cw; ++cx) {
+        ++total_cells;
+        const uint8_t ycnt = sat_y_cnt_cur[cx];
+        if (ycnt > 0 && (ycnt < 4 || spread_cur[cx] > 0.04f)) {
+          ++thin_yellow_cells;
+        }
+        float cb_hf = 0.0f;
+        float cr_hf = 0.0f;
+        if (cx + 1 < cw) {
+          cb_hf = std::max(cb_hf, std::abs(cb_cur[cx + 1] - cb_cur[cx]));
+          cr_hf = std::max(cr_hf, std::abs(cr_cur[cx + 1] - cr_cur[cx]));
+        }
+        if (has_next) {
+          cb_hf = std::max(cb_hf, std::abs(cb_next[cx] - cb_cur[cx]));
+          cr_hf = std::max(cr_hf, std::abs(cr_next[cx] - cr_cur[cx]));
+        }
+        if (cb_hf > 0.06f) {
+          ++all_cb_hf_cells;
+        }
+        if (cb_hf > 0.10f && cb_hf >= 0.85f * cr_hf &&
+            cb_min_cur[cx] < -0.18f) {
+          ++neg_cb_hf_cells;
+        }
+      }
+    }
+  }
+
+  float thin_y_csc = 0.0f;
+  float neg_cb_csc = 0.0f;
+  if (total_cells > 0) {
+    const float inv_total = 1.0f / static_cast<float>(total_cells);
+    const float thin_ratio =
+        static_cast<float>(thin_yellow_cells) * inv_total;
+    if (thin_ratio > 0.001f) {
+      thin_y_csc =
+          std::min(1.0f, std::sqrt((thin_ratio - 0.001f) / 0.018f));
+    }
+    const float neg_cb_ratio =
+        static_cast<float>(neg_cb_hf_cells) * inv_total;
+    const float all_cb_ratio =
+        static_cast<float>(all_cb_hf_cells) * inv_total;
+    if (neg_cb_ratio > 0.005f && all_cb_ratio < 0.50f) {
+      neg_cb_csc = std::min(
+          0.75f, 0.75f * std::sqrt((neg_cb_ratio - 0.005f) / 0.08f));
+    }
+  }
+  float csc = std::max(global_csc, std::max(thin_y_csc, neg_cb_csc));
+  if (csc >= 0.95f) {
+    csc = 1.0f;
+  }
+  return csc;
+}
+
 Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
                   ThreadPool* pool, std::vector<uint8_t>* compressed) {
   if (jpeg_settings.libjpeg_quality > 0) {

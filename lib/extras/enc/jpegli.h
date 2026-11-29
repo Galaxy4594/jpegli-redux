@@ -67,6 +67,13 @@ struct JpegSettings {
 // reaches 90 (saturated red/cyan/magenta content), and 1.0f otherwise.
 float DetectSaturatedRedChromaScale(const PackedPixelFile& ppf);
 
+// Auto-detects Cb-to-Cr quantization alignment factor in [0.0, 1.0] to prevent
+// yellow/warm and vivid negative-Cb HF desaturation in both 4:4:4 and
+// non-sharp_yuv subsampled modes. Values >= 0.95 snap to 1.0 so Cb and Cr share
+// a single chroma DQT table.
+float DetectColorShiftCorrection(const PackedPixelFile& ppf, bool is_444,
+                                 bool use_sharpyuv);
+
 Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
                   ThreadPool* pool, std::vector<uint8_t>* compressed);
 
