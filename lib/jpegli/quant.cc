@@ -745,23 +745,33 @@ void SetQuantMatrices(j_compress_ptr cinfo, float distances[NUM_QUANT_TBLS],
           } else if (uv >= 3 && uv <= 4 && (u <= 1 || v <= 1)) {
             base_val *= 0.84f;
           } else if (uv >= 7) {
-            float high_scale = 1.0f + 0.08f * static_cast<float>(uv - 6);
-            if (u >= 6 && v >= 6) {
-              high_scale *= 1.18f;
-            }
+            // Gentle HF rolloff at high quality; taper off at low quality
+            // where kExponent already makes HF steps very coarse.
+            float hq_taper =
+                std::max(0.0f, std::min(1.0f, (4.0f - distances[0]) / 2.5f));
+            float high_scale =
+                1.0f + (0.04f * hq_taper) * static_cast<float>(uv - 6);
             base_val *= high_scale;
+          }
+          // At moderate/low quality (distance > 2.0), jpegli's kExponent makes
+          // Luma HF grow 2-3x steeper than DC/LF. Gently ease Luma mid/HF
+          // (uv >= 3) while keeping DC intact so fine shadow/foliage detail
+          // is not crushed without losing low-bitrate gradient DC precision.
+          if (distances[0] > 2.0f && uv >= 3) {
+            float steep_t =
+                std::min(1.0f, (distances[0] - 2.0f) / 6.0f);
+            base_val *= (1.0f - 0.10f * steep_t);
           }
           if (uv >= 2 && m->use_adaptive_quantization && !m->trellis_rdoq &&
               m->cicp_transfer_function != kTransferFunctionPQ &&
               m->cicp_transfer_function != kTransferFunctionHLG) {
-            base_val *= 1.13f;
+            base_val *= 1.08f;
           }
         } else {
           // For chroma, protect DC and linear gradient slopes (u + v <= 1) as
           // well as the low-frequency CSF peak (u + v <= 3) to prevent 8x8
-          // chroma blocking on smooth color gradients, cap the extreme
-          // bottom-right corner cliff in kBaseQuantMatrixYCbCr, and in 4:4:4
-          // keep Chroma/Luma DQT balanced (~2x) for crisp color edges.
+          // chroma blocking on smooth color gradients, and cap the extreme
+          // bottom-right corner cliff in kBaseQuantMatrixYCbCr.
           if (uv == 0) {
             base_val *= 0.78f;
           } else if (uv == 1) {
@@ -774,7 +784,7 @@ void SetQuantMatrices(j_compress_ptr cinfo, float distances[NUM_QUANT_TBLS],
             base_val *= 1.0f + 0.10f * static_cast<float>(uv - 4);
           }
           if (!is_yuv420) {
-            base_val *= 0.78f;
+            base_val *= 0.90f;
           }
           // Cap extreme Nelder-Mead spikes relative to the effective luma step
           // (accounting for k420Rescale in 4:2:0 so the small 0.055-0.080
@@ -784,20 +794,15 @@ void SetQuantMatrices(j_compress_ptr cinfo, float distances[NUM_QUANT_TBLS],
           base_val = std::min(base_val, luma_cap);
         }
         // At low quality (distance > 4.5, e.g. low-bitrate target_size or Q<50),
-        // smoothly shift trellis_rdoq's DQT budget away from coarse HF noise
-        // toward DC and linear gradient slopes (u+v <= 1) while keeping the
-        // mid-frequency CSF passband (2 <= u+v <= 5) intact.
+        // gently protect linear gradient slopes (u+v == 1) and chroma DC/LF
+        // without over-inflating Luma HF.
         if (m->trellis_rdoq) {
           float lq = std::max(
               0.0f, std::min(1.0f, (distances[quant_idx] - 4.5f) / 6.0f));
           if (lq > 0.0f) {
             if (quant_idx == 0) {
-              if (uv == 0) {
-                base_val *= (1.0f - 0.10f * lq);
-              } else if (uv == 1) {
-                base_val *= (1.0f - 0.20f * lq);
-              } else if (uv >= 6) {
-                base_val *= (1.0f + 0.12f * lq);
+              if (uv == 1) {
+                base_val *= (1.0f - 0.12f * lq);
               }
             } else {
               if (uv == 0) {

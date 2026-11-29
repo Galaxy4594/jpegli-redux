@@ -1588,6 +1588,17 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
         if (sharpyuv_luma) {
           lambda_scale *= 0.88f;
         }
+        if (is_luma) {
+          // Protect deep shadows (Y < 64) against trellis AC collapse (high
+          // 203-nit contrast sensitivity on fine detail in dark shadows)
+          // without taxing midtones or highlights (handled by GammaModulation).
+          float block_y =
+              128.0f + static_cast<float>(cblock[0]) * (1.0f / 128.0f);
+          if (block_y < 64.0f) {
+            float shadow_t = Clamp((64.0f - block_y) / 64.0f, 0.0f, 1.0f);
+            lambda_scale *= (1.0f - 0.45f * shadow_t);
+          }
+        }
         if (text_score > 0.0f) {
           // Sharp text/graphics on flat backgrounds have broadband DCT spectra
           // that mimic noisy texture; prevent AQ from over-quantizing them.
