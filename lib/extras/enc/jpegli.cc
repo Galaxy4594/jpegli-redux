@@ -333,17 +333,34 @@ float DetectSaturatedRedChromaScale(const PackedPixelFile& ppf) {
   uint64_t total = 0;
   for (const auto& frame : ppf.frames) {
     const PackedImage& img = frame.color;
-    if (img.format.num_channels < 3) continue;
-    for (size_t y = 0; y < img.ysize; y += 4) {
-      for (size_t x = 0; x < img.xsize; ++x) {
-        float r = img.GetPixelValue(y, x, 0);
-        float g = img.GetPixelValue(y, x, 1);
-        float b = img.GetPixelValue(y, x, 2);
-        float cr = 255.0f * (0.5f * r - 0.418688f * g - 0.081312f * b);
-        int mag = static_cast<int>(std::abs(cr) + 0.5f);
-        if (mag > 128) mag = 128;
-        ++hist[mag];
-        ++total;
+    const size_t nc = img.format.num_channels;
+    if (nc < 3) continue;
+    if (img.format.data_type == JPEGLI_TYPE_UINT8) {
+      const uint8_t* base = reinterpret_cast<const uint8_t*>(img.pixels());
+      for (size_t y = 0; y < img.ysize; y += 4) {
+        const uint8_t* p = base + y * img.stride;
+        for (size_t x = 0; x < img.xsize; ++x, p += nc) {
+          int cr = 16384 * static_cast<int>(p[0]) -
+                   13720 * static_cast<int>(p[1]) -
+                   2664 * static_cast<int>(p[2]);
+          int mag = ((cr < 0 ? -cr : cr) + 16384) >> 15;
+          if (mag > 128) mag = 128;
+          ++hist[mag];
+        }
+        total += img.xsize;
+      }
+    } else {
+      for (size_t y = 0; y < img.ysize; y += 4) {
+        for (size_t x = 0; x < img.xsize; ++x) {
+          float r = img.GetPixelValue(y, x, 0);
+          float g = img.GetPixelValue(y, x, 1);
+          float b = img.GetPixelValue(y, x, 2);
+          float cr = 255.0f * (0.5f * r - 0.418688f * g - 0.081312f * b);
+          int mag = static_cast<int>(std::abs(cr) + 0.5f);
+          if (mag > 128) mag = 128;
+          ++hist[mag];
+          ++total;
+        }
       }
     }
   }
@@ -441,6 +458,103 @@ float DetectColorShiftCorrection(const PackedPixelFile& ppf, bool is_444,
     cb_min_cur.resize(cw);
     spread_cur.resize(cw);
     sat_y_cnt_cur.resize(cw);
+
+    const bool is_u8 = (img.format.data_type == JPEGLI_TYPE_UINT8);
+    const size_t nc = img.format.num_channels;
+    if (is_u8) {
+      // Pure fixed-point integer path (scale = 255 * 256 = 65280) to avoid
+      // per-pixel float conversions on large 8-bit RGB images.
+      const uint8_t* u8_base = reinterpret_cast<const uint8_t*>(img.pixels());
+      std::vector<int32_t> cb_i_cur(cw);
+      std::vector<int32_t> cb_i_next(cw);
+      std::vector<int32_t> cr_i_cur(cw);
+      std::vector<int32_t> cr_i_next(cw);
+      std::vector<int32_t> cb_i_min(cw);
+      std::vector<int32_t> sp_i_cur(cw);
+      const size_t step2 = 2 * nc;
+
+      auto is_sat_y_u8 = [](int r, int g, int b) -> uint8_t {
+        int rg_min = r < g ? r : g;
+        int diff_rg = r - g;
+        if (diff_rg < 0) diff_rg = -diff_rg;
+        return (r >= 90 && (rg_min - b) >= 57 && diff_rg <= 89) ? 1 : 0;
+      };
+      auto scan_u8_row = [&](size_t cy, int32_t* cb_out, int32_t* cr_out,
+                             int32_t* cb_min_out, int32_t* sp_out,
+                             uint8_t* y_cnt_out) {
+        const uint8_t* p0 = u8_base + (2 * cy) * img.stride;
+        const uint8_t* p1 = p0 + img.stride;
+        for (size_t cx = 0; cx < cw; ++cx, p0 += step2, p1 += step2) {
+          int r00 = p0[0], g00 = p0[1], b00 = p0[2];
+          int r01 = p0[nc], g01 = p0[nc + 1], b01 = p0[nc + 2];
+          int r10 = p1[0], g10 = p1[1], b10 = p1[2];
+          int r11 = p1[nc], g11 = p1[nc + 1], b11 = p1[nc + 2];
+          int cb00 = -43 * r00 - 85 * g00 + 128 * b00;
+          int cb01 = -43 * r01 - 85 * g01 + 128 * b01;
+          int cb10 = -43 * r10 - 85 * g10 + 128 * b10;
+          int cb11 = -43 * r11 - 85 * g11 + 128 * b11;
+          cb_out[cx] = (cb00 + cb01 + cb10 + cb11) >> 2;
+          int cr00 = 128 * r00 - 107 * g00 - 21 * b00;
+          int cr01 = 128 * r01 - 107 * g01 - 21 * b01;
+          int cr10 = 128 * r10 - 107 * g10 - 21 * b10;
+          int cr11 = 128 * r11 - 107 * g11 - 21 * b11;
+          cr_out[cx] = (cr00 + cr01 + cr10 + cr11) >> 2;
+          if (cb_min_out || sp_out) {
+            int mn = std::min(std::min(cb00, cb01), std::min(cb10, cb11));
+            int mx = std::max(std::max(cb00, cb01), std::max(cb10, cb11));
+            if (cb_min_out) cb_min_out[cx] = mn;
+            if (sp_out) sp_out[cx] = mx - mn;
+          }
+          if (y_cnt_out) {
+            y_cnt_out[cx] = is_sat_y_u8(r00, g00, b00) +
+                            is_sat_y_u8(r01, g01, b01) +
+                            is_sat_y_u8(r10, g10, b10) +
+                            is_sat_y_u8(r11, g11, b11);
+          }
+        }
+      };
+
+      for (size_t cy = 0; cy < ch; cy += row_stride) {
+        scan_u8_row(cy, cb_i_cur.data(), cr_i_cur.data(), cb_i_min.data(),
+                    sp_i_cur.data(), sat_y_cnt_cur.data());
+        const bool has_next = (cy + 1 < ch);
+        if (has_next) {
+          scan_u8_row(cy + 1, cb_i_next.data(), cr_i_next.data(), nullptr,
+                      nullptr, nullptr);
+        }
+        for (size_t cx = 0; cx < cw; ++cx) {
+          ++total_cells;
+          const uint8_t ycnt = sat_y_cnt_cur[cx];
+          if (ycnt > 0 && (ycnt < 4 || sp_i_cur[cx] > 2611)) {
+            ++thin_yellow_cells;
+          }
+          int32_t cb_hf = 0;
+          int32_t cr_hf = 0;
+          if (cx + 1 < cw) {
+            int32_t dcb = cb_i_cur[cx + 1] - cb_i_cur[cx];
+            int32_t dcr = cr_i_cur[cx + 1] - cr_i_cur[cx];
+            cb_hf = dcb < 0 ? -dcb : dcb;
+            cr_hf = dcr < 0 ? -dcr : dcr;
+          }
+          if (has_next) {
+            int32_t dcb = cb_i_next[cx] - cb_i_cur[cx];
+            int32_t dcr = cr_i_next[cx] - cr_i_cur[cx];
+            if (dcb < 0) dcb = -dcb;
+            if (dcr < 0) dcr = -dcr;
+            if (dcb > cb_hf) cb_hf = dcb;
+            if (dcr > cr_hf) cr_hf = dcr;
+          }
+          if (cb_hf > 3917) {
+            ++all_cb_hf_cells;
+          }
+          if (cb_hf > 6528 && cb_hf * 20 >= cr_hf * 17 &&
+              cb_i_min[cx] < -11750) {
+            ++neg_cb_hf_cells;
+          }
+        }
+      }
+      continue;
+    }
 
     auto scan_cell_row = [&](size_t cy, float* cb_out, float* cr_out,
                              float* cb_min_out, float* sp_out,
