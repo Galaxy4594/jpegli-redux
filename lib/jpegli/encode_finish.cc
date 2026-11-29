@@ -7,12 +7,18 @@
 #include "lib/jpegli/encode_finish.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -167,6 +173,89 @@ const SpatialBasisTable& GetSpatialBasis() {
   static const SpatialBasisTable kTable;
   return kTable;
 }
+
+class ScopedThreadPool {
+ public:
+  explicit ScopedThreadPool(size_t num_threads)
+      : num_threads_(std::max<size_t>(1, num_threads)) {
+    if (num_threads_ > 1) {
+      workers_.reserve(num_threads_ - 1);
+      for (size_t tid = 1; tid < num_threads_; ++tid) {
+        workers_.emplace_back([this, tid]() { WorkerLoop(tid); });
+      }
+    }
+  }
+
+  ~ScopedThreadPool() {
+    if (!workers_.empty()) {
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        stop_ = true;
+        ++epoch_;
+      }
+      cv_.notify_all();
+      for (auto& w : workers_) {
+        w.join();
+      }
+    }
+  }
+
+  size_t NumThreads() const { return num_threads_; }
+
+  template <typename Fn>
+  void Run(Fn&& fn) {
+    if (num_threads_ <= 1) {
+      fn(0, 1);
+      return;
+    }
+    std::function<void(size_t, size_t)> task(std::forward<Fn>(fn));
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      task_ = &task;
+      remaining_ = num_threads_ - 1;
+      ++epoch_;
+    }
+    cv_.notify_all();
+    task(0, num_threads_);
+    std::unique_lock<std::mutex> lock(mu_);
+    done_cv_.wait(lock, [this]() { return remaining_ == 0; });
+    task_ = nullptr;
+  }
+
+ private:
+  void WorkerLoop(size_t tid) {
+    uint64_t seen_epoch = 0;
+    for (;;) {
+      std::function<void(size_t, size_t)>* cur_task = nullptr;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this, seen_epoch]() { return epoch_ != seen_epoch; });
+        seen_epoch = epoch_;
+        if (stop_) return;
+        cur_task = task_;
+      }
+      (*cur_task)(tid, num_threads_);
+      bool last = false;
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        last = (--remaining_ == 0);
+      }
+      if (last) {
+        done_cv_.notify_one();
+      }
+    }
+  }
+
+  size_t num_threads_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::condition_variable done_cv_;
+  std::function<void(size_t, size_t)>* task_ = nullptr;
+  uint64_t epoch_ = 0;
+  size_t remaining_ = 0;
+  bool stop_ = false;
+  std::vector<std::thread> workers_;
+};
 
 // Precomputed Sobolev H^-1 / 2-Wasserstein radial transport weights
 // in natural order: 1 / sqrt(1 + 0.10 * (u^2 + v^2)).
@@ -1387,20 +1476,68 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
   const Rebind<int16_t, decltype(df)> di16;
   const size_t N = Lanes(df);
 
+  size_t total_all_blocks = 0;
+  for (int c = 0; c < cinfo->num_components; ++c) {
+    total_all_blocks +=
+        static_cast<size_t>(cinfo->comp_info[c].height_in_blocks) *
+        cinfo->comp_info[c].width_in_blocks;
+  }
+  const unsigned hw_threads = std::thread::hardware_concurrency();
+  const size_t num_threads =
+      (total_all_blocks >= 4096 && hw_threads > 1)
+          ? std::min<size_t>(hw_threads, 12)
+          : 1;
+  ScopedThreadPool pool(num_threads);
+
   // Pass 1: Build real AC Huffman bit prices per AC Huffman table slot from
   // plain-rounded coefficients (heap-allocated to keep stack frame small).
   std::vector<uint32_t> ac_freq_buf(NUM_HUFF_TBLS * 257, 0);
   bool table_used[NUM_HUFF_TBLS] = {};
   for (int c = 0; c < cinfo->num_components; ++c) {
-    const jpeg_component_info* comp = &cinfo->comp_info[c];
-    const int tbl = std::max(0, std::min(comp->ac_tbl_no, NUM_HUFF_TBLS - 1));
+    const int tbl = std::max(
+        0, std::min(cinfo->comp_info[c].ac_tbl_no, NUM_HUFF_TBLS - 1));
     table_used[tbl] = true;
-    const float* qmc = m->quant_mul[c];
-    uint32_t* freq = &ac_freq_buf[tbl * 257];
-    for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
-      JBLOCKARRAY blocks = GetBlockRow(cinfo, c, by);
-      for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx) {
-        AccumulatePlainAcHistogram(&blocks[0][bx][0], qmc, freq);
+  }
+  if (num_threads == 1) {
+    for (int c = 0; c < cinfo->num_components; ++c) {
+      const jpeg_component_info* comp = &cinfo->comp_info[c];
+      const int tbl = std::max(0, std::min(comp->ac_tbl_no, NUM_HUFF_TBLS - 1));
+      const float* qmc = m->quant_mul[c];
+      uint32_t* freq = &ac_freq_buf[tbl * 257];
+      for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
+        JBLOCKARRAY blocks = GetBlockRow(cinfo, c, by);
+        for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx) {
+          AccumulatePlainAcHistogram(&blocks[0][bx][0], qmc, freq);
+        }
+      }
+    }
+  } else {
+    std::vector<uint32_t> tl_freq(num_threads * NUM_HUFF_TBLS * 257, 0);
+    pool.Run([&](size_t tid, size_t nt) {
+      uint32_t* my_buf = &tl_freq[tid * NUM_HUFF_TBLS * 257];
+      for (int c = 0; c < cinfo->num_components; ++c) {
+        const jpeg_component_info* comp = &cinfo->comp_info[c];
+        const int tbl =
+            std::max(0, std::min(comp->ac_tbl_no, NUM_HUFF_TBLS - 1));
+        const float* qmc = m->quant_mul[c];
+        uint32_t* freq = &my_buf[tbl * 257];
+        const JDIMENSION h = comp->height_in_blocks;
+        const JDIMENSION y0 =
+            static_cast<JDIMENSION>((static_cast<uint64_t>(h) * tid) / nt);
+        const JDIMENSION y1 = static_cast<JDIMENSION>(
+            (static_cast<uint64_t>(h) * (tid + 1)) / nt);
+        for (JDIMENSION by = y0; by < y1; ++by) {
+          JBLOCKARRAY blocks = GetBlockRow(cinfo, c, by);
+          for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx) {
+            AccumulatePlainAcHistogram(&blocks[0][bx][0], qmc, freq);
+          }
+        }
+      }
+    });
+    for (size_t tid = 0; tid < num_threads; ++tid) {
+      const uint32_t* src = &tl_freq[tid * NUM_HUFF_TBLS * 257];
+      for (size_t i = 0; i < NUM_HUFF_TBLS * 257; ++i) {
+        ac_freq_buf[i] += src[i];
       }
     }
   }
@@ -1479,8 +1616,9 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
 
     // Pre-pass: SIMD 3-class DCT structure / maskability classifier with
     // content-only median normalization (ignoring flat blocks < 1.0 variance).
-    const size_t num_blocks =
-        static_cast<size_t>(comp->height_in_blocks) * comp->width_in_blocks;
+    const size_t w_blk_c = comp->width_in_blocks;
+    const size_t h_blk_c = comp->height_in_blocks;
+    const size_t num_blocks = h_blk_c * w_blk_c;
     std::vector<float> block_ac_energy;
     std::vector<float> block_raw_mask;
     std::vector<uint8_t> block_is_smooth(num_blocks, 0);
@@ -1492,65 +1630,74 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
       content_masks.reserve(num_blocks);
       static constexpr float kInvQ4Scale = 1.0f / 128.0f;
       static constexpr float kMinContentVariance = 1.0f;
-      const auto v_inv_q4 = Set(df, kInvQ4Scale);
 
-      for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
-        JBLOCKARRAY blocks = GetBlockRow(cinfo, c, by);
-        const float* qf = m->quant_field.Row(by * v_factor);
-        for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx) {
-          const int16_t* cblock = &blocks[0][bx][0];
-          auto v_ac = Zero(df);
-          auto v_hf = Zero(df);
-          auto v_diag = Zero(df);
-          auto v_peak = Zero(df);
-          for (size_t z = 0; z < DCTSIZE2; z += N) {
-            const auto v =
-                Mul(ConvertTo(df, PromoteTo(di32, LoadU(di16, cblock + z))),
-                    v_inv_q4);
-            const auto e = Mul(v, v);
-            const auto e_ac = Mul(e, Load(df, basis_tbl.ac_mask + z));
-            v_ac = Add(v_ac, e_ac);
-            v_hf = MulAdd(e, Load(df, basis_tbl.hf_mask + z), v_hf);
-            v_diag = MulAdd(e, Load(df, basis_tbl.diag_mask + z), v_diag);
-            v_peak = Max(v_peak, e_ac);
-          }
-          const float ac_energy = GetLane(SumOfLanes(df, v_ac));
-          const float hf_energy = GetLane(SumOfLanes(df, v_hf));
-          const float diag_energy = GetLane(SumOfLanes(df, v_diag));
-          const float peak_energy = GetLane(MaxOfLanes(df, v_peak));
+      pool.Run([&](size_t tid, size_t nt) {
+        const auto v_inv_q4 = Set(df, kInvQ4Scale);
+        const JDIMENSION y0 = static_cast<JDIMENSION>(
+            (static_cast<uint64_t>(h_blk_c) * tid) / nt);
+        const JDIMENSION y1 = static_cast<JDIMENSION>(
+            (static_cast<uint64_t>(h_blk_c) * (tid + 1)) / nt);
+        for (JDIMENSION by = y0; by < y1; ++by) {
+          JBLOCKARRAY blocks = GetBlockRow(cinfo, c, by);
+          const float* qf = m->quant_field.Row(by * v_factor);
+          for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx) {
+            const int16_t* cblock = &blocks[0][bx][0];
+            auto v_ac = Zero(df);
+            auto v_hf = Zero(df);
+            auto v_diag = Zero(df);
+            auto v_peak = Zero(df);
+            for (size_t z = 0; z < DCTSIZE2; z += N) {
+              const auto v =
+                  Mul(ConvertTo(df, PromoteTo(di32, LoadU(di16, cblock + z))),
+                      v_inv_q4);
+              const auto e = Mul(v, v);
+              const auto e_ac = Mul(e, Load(df, basis_tbl.ac_mask + z));
+              v_ac = Add(v_ac, e_ac);
+              v_hf = MulAdd(e, Load(df, basis_tbl.hf_mask + z), v_hf);
+              v_diag = MulAdd(e, Load(df, basis_tbl.diag_mask + z), v_diag);
+              v_peak = Max(v_peak, e_ac);
+            }
+            const float ac_energy = GetLane(SumOfLanes(df, v_ac));
+            const float hf_energy = GetLane(SumOfLanes(df, v_hf));
+            const float diag_energy = GetLane(SumOfLanes(df, v_diag));
+            const float peak_energy = GetLane(MaxOfLanes(df, v_peak));
 
-          float inv_ac = 1.0f / (ac_energy + 1e-6f);
-          float spread = 1.0f - Clamp((peak_energy * inv_ac) * 3.0f, 0.0f, 1.0f);
-          float isotropy = Clamp((diag_energy * inv_ac) * 2.5f, 0.0f, 1.0f);
-          float maskability = spread * (0.4f + 0.6f * isotropy);
-          float raw_mask = qf[bx * h_factor] * maskability;
+            float inv_ac = 1.0f / (ac_energy + 1e-6f);
+            float spread =
+                1.0f - Clamp((peak_energy * inv_ac) * 3.0f, 0.0f, 1.0f);
+            float isotropy = Clamp((diag_energy * inv_ac) * 2.5f, 0.0f, 1.0f);
+            float maskability = spread * (0.4f + 0.6f * isotropy);
+            float raw_mask = qf[bx * h_factor] * maskability;
 
-          size_t bidx = static_cast<size_t>(by) * comp->width_in_blocks + bx;
-          block_ac_energy[bidx] = ac_energy;
-          block_raw_mask[bidx] = raw_mask;
-          if (ac_energy < 1.0f || (hf_energy < 1.5f && ac_energy < 150.0f)) {
-            block_is_smooth[bidx] = 1;
+            size_t bidx = static_cast<size_t>(by) * w_blk_c + bx;
+            block_ac_energy[bidx] = ac_energy;
+            block_raw_mask[bidx] = raw_mask;
+            if (ac_energy < 1.0f || (hf_energy < 1.5f && ac_energy < 150.0f)) {
+              block_is_smooth[bidx] = 1;
+            }
           }
         }
-      }
-      if (comp->width_in_blocks >= 2 && comp->height_in_blocks >= 2) {
+      });
+      if (w_blk_c >= 2 && h_blk_c >= 2) {
         std::vector<float> smoothed(num_blocks);
-        const size_t w_blk = comp->width_in_blocks;
-        const size_t h_blk = comp->height_in_blocks;
-        for (size_t by = 0; by < h_blk; ++by) {
-          size_t y_up = (by > 0) ? (by - 1) : 0;
-          size_t y_dn = (by + 1 < h_blk) ? (by + 1) : (h_blk - 1);
-          const float* r_c = &block_raw_mask[by * w_blk];
-          const float* r_u = &block_raw_mask[y_up * w_blk];
-          const float* r_d = &block_raw_mask[y_dn * w_blk];
-          float* r_o = &smoothed[by * w_blk];
-          for (size_t bx = 0; bx < w_blk; ++bx) {
-            size_t x_l = (bx > 0) ? (bx - 1) : 0;
-            size_t x_r = (bx + 1 < w_blk) ? (bx + 1) : (w_blk - 1);
-            r_o[bx] = 0.50f * r_c[bx] +
-                      0.125f * (r_c[x_l] + r_c[x_r] + r_u[bx] + r_d[bx]);
+        pool.Run([&](size_t tid, size_t nt) {
+          const size_t y0 = (h_blk_c * tid) / nt;
+          const size_t y1 = (h_blk_c * (tid + 1)) / nt;
+          for (size_t by = y0; by < y1; ++by) {
+            size_t y_up = (by > 0) ? (by - 1) : 0;
+            size_t y_dn = (by + 1 < h_blk_c) ? (by + 1) : (h_blk_c - 1);
+            const float* r_c = &block_raw_mask[by * w_blk_c];
+            const float* r_u = &block_raw_mask[y_up * w_blk_c];
+            const float* r_d = &block_raw_mask[y_dn * w_blk_c];
+            float* r_o = &smoothed[by * w_blk_c];
+            for (size_t bx = 0; bx < w_blk_c; ++bx) {
+              size_t x_l = (bx > 0) ? (bx - 1) : 0;
+              size_t x_r = (bx + 1 < w_blk_c) ? (bx + 1) : (w_blk_c - 1);
+              r_o[bx] = 0.50f * r_c[bx] +
+                        0.125f * (r_c[x_l] + r_c[x_r] + r_u[bx] + r_d[bx]);
+            }
           }
-        }
+        });
         block_raw_mask.swap(smoothed);
       }
       for (size_t bidx = 0; bidx < num_blocks; ++bidx) {
@@ -1566,267 +1713,412 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
       }
     }
 
-    // 1-row causal seam buffers for smooth gradient continuity refinement.
-    const size_t w_blk_c = comp->width_in_blocks;
-    std::vector<float> prev_row_rec_bot(w_blk_c * 8, 0.0f);
-    std::vector<float> prev_row_orig_bot(w_blk_c * 8, 0.0f);
-    std::vector<uint8_t> prev_row_valid(w_blk_c, 0);
-    std::vector<float> cur_row_rec_bot(w_blk_c * 8, 0.0f);
-    std::vector<float> cur_row_orig_bot(w_blk_c * 8, 0.0f);
-    std::vector<uint8_t> cur_row_valid(w_blk_c, 0);
+    auto process_block = [&](JDIMENSION by, JDIMENSION bx, int16_t* cblock,
+                             bool allow_seam, float prev_col_rec_right[8],
+                             float prev_col_orig_right[8],
+                             bool& prev_col_valid,
+                             const float* prev_row_rec_bot_bx,
+                             const float* prev_row_orig_bot_bx,
+                             uint8_t prev_row_valid_bx,
+                             float* cur_row_rec_bot_bx,
+                             float* cur_row_orig_bot_bx,
+                             uint8_t* cur_row_valid_bx) {
+      const size_t bidx = static_cast<size_t>(by) * w_blk_c + bx;
 
-    for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
-      JBLOCKARRAY blocks = GetBlockRow(cinfo, c, by);
-      float prev_col_rec_right[8] = {};
-      float prev_col_orig_right[8] = {};
-      bool prev_col_valid = false;
-      std::fill(cur_row_valid.begin(), cur_row_valid.end(), 0);
-      for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx) {
-        int16_t* cblock = &blocks[0][bx][0];
-        const size_t bidx = static_cast<size_t>(by) * w_blk_c + bx;
-
-        float text_score = 0.0f;
-        bool has_clip = false;
-        bool has_smooth_edge = false;
-        if (m->text_block_map[c] != nullptr) {
-          uint8_t flags = m->text_block_map[c][bidx];
-          has_clip = ((flags & 0x80) != 0);
-          has_smooth_edge = ((flags & 0x40) != 0);
-          text_score = static_cast<float>(flags & 0x3F) * (1.0f / 63.0f);
-        }
-        if (!is_luma && m->text_block_map[0] != nullptr) {
-          const jpeg_component_info* ycomp = &cinfo->comp_info[0];
-          uint8_t max_yts = 0;
-          for (size_t dy = 0; dy < v_factor; ++dy) {
-            size_t yby =
-                std::min<size_t>(by * v_factor + dy, ycomp->height_in_blocks - 1);
-            for (size_t dx = 0; dx < h_factor; ++dx) {
-              size_t ybx =
-                  std::min<size_t>(bx * h_factor + dx, ycomp->width_in_blocks - 1);
-              uint8_t yflags =
-                  m->text_block_map[0][yby * ycomp->width_in_blocks + ybx];
-              if ((yflags & 0x40) != 0) has_smooth_edge = true;
-              uint8_t yts = yflags & 0x3F;
-              if (yts > max_yts) max_yts = yts;
-            }
-          }
-          text_score = std::max(text_score,
-                                static_cast<float>(max_yts) * (1.0f / 63.0f));
-        }
-
-        const bool is_smooth_grad =
-            (!block_is_smooth.empty() && block_is_smooth[bidx] != 0 &&
-             text_score <= 0.05f);
-        const bool do_spatial_refine =
-            m->spatial_refine && (text_score > 0.05f || (is_luma && has_clip));
-        bool has_smooth_nbr = is_smooth_grad;
-        if (!has_smooth_nbr && !block_is_smooth.empty()) {
-          const size_t h_blk_c = comp->height_in_blocks;
-          if ((bx > 0 && block_is_smooth[bidx - 1]) ||
-              (bx + 1 < w_blk_c && block_is_smooth[bidx + 1]) ||
-              (by > 0 && block_is_smooth[bidx - w_blk_c]) ||
-              (by + 1 < h_blk_c && block_is_smooth[bidx + w_blk_c])) {
-            has_smooth_nbr = true;
+      float text_score = 0.0f;
+      bool has_clip = false;
+      bool has_smooth_edge = false;
+      if (m->text_block_map[c] != nullptr) {
+        uint8_t flags = m->text_block_map[c][bidx];
+        has_clip = ((flags & 0x80) != 0);
+        has_smooth_edge = ((flags & 0x40) != 0);
+        text_score = static_cast<float>(flags & 0x3F) * (1.0f / 63.0f);
+      }
+      if (!is_luma && m->text_block_map[0] != nullptr) {
+        const jpeg_component_info* ycomp = &cinfo->comp_info[0];
+        uint8_t max_yts = 0;
+        for (size_t dy = 0; dy < v_factor; ++dy) {
+          size_t yby =
+              std::min<size_t>(by * v_factor + dy, ycomp->height_in_blocks - 1);
+          for (size_t dx = 0; dx < h_factor; ++dx) {
+            size_t ybx = std::min<size_t>(bx * h_factor + dx,
+                                          ycomp->width_in_blocks - 1);
+            uint8_t yflags =
+                m->text_block_map[0][yby * ycomp->width_in_blocks + ybx];
+            if ((yflags & 0x40) != 0) has_smooth_edge = true;
+            uint8_t yts = yflags & 0x3F;
+            if (yts > max_yts) max_yts = yts;
           }
         }
-        const bool do_dering_refine = m->spatial_refine && !do_spatial_refine &&
-                                      has_smooth_edge && has_smooth_nbr;
-        const bool do_seam_refine =
-            m->spatial_refine && !is_luma && !do_spatial_refine &&
-            !do_dering_refine && is_smooth_grad;
-        int16_t raw_cblock[DCTSIZE2];
-        if (do_spatial_refine || do_dering_refine || do_seam_refine) {
-          memcpy(raw_cblock, cblock, DCTSIZE2 * sizeof(int16_t));
-        }
+        text_score = std::max(text_score,
+                              static_cast<float>(max_yts) * (1.0f / 63.0f));
+      }
 
-        float lambda_scale = 1.0f;
-        if (use_aq && !block_ac_energy.empty()) {
-          if (block_ac_energy[bidx] < 1.0f || is_smooth_grad) {
-            lambda_scale *= 0.45f;
-          } else {
-            float norm_mask = block_raw_mask[bidx] / median_mask;
-            lambda_scale *= Clamp(0.65f + 0.35f * norm_mask, 0.45f, aq_hi_cap);
-          }
-        }
-        if (sharpyuv_luma) {
-          lambda_scale *= 0.88f;
-        }
-        if (is_luma) {
-          float block_y =
-              128.0f + static_cast<float>(cblock[0]) * (1.0f / 128.0f);
-          if (block_y < 64.0f) {
-            float shadow_t = Clamp((64.0f - block_y) / 64.0f, 0.0f, 1.0f);
-            lambda_scale *= (1.0f - 0.45f * shadow_t);
-          }
-        }
-        if (text_score > 0.0f) {
-          float target_ls = is_luma ? 0.85f : 0.95f;
-          if (lambda_scale > target_ls) {
-            lambda_scale += text_score * (target_ls - lambda_scale);
-          }
-        }
-
-        float dc_only_penalty = 0.0f;
-        if (m->wasserstein_quant && is_luma && !block_ac_energy.empty() &&
-            comp->width_in_blocks >= 2 && comp->height_in_blocks >= 2) {
-          const size_t w_blk = comp->width_in_blocks;
-          const size_t h_blk = comp->height_in_blocks;
-          size_t y_up = (by > 0) ? (by - 1) : 0;
-          size_t y_dn = (by + 1 < h_blk) ? (by + 1) : (h_blk - 1);
-          size_t x_l = (bx > 0) ? (bx - 1) : 0;
-          size_t x_r = (bx + 1 < w_blk) ? (bx + 1) : (w_blk - 1);
-          float nbr_e = 0.25f * (block_ac_energy[by * w_blk + x_l] +
-                                 block_ac_energy[by * w_blk + x_r] +
-                                 block_ac_energy[y_up * w_blk + bx] +
-                                 block_ac_energy[y_dn * w_blk + bx]);
-          if (nbr_e > 4.0f) {
-            dc_only_penalty = 0.5f * Clamp((nbr_e - 4.0f) / 20.0f, 0.0f, 1.0f);
-          }
-        }
-
-        TrellisQuantizeBlock(cblock, qmc, prices[tbl], weights,
-                             base_lambda * lambda_scale, dc_only_penalty);
-
-        if (do_spatial_refine) {
-          RefineTextBlockSpatial(raw_cblock, cblock, qtable->quantval,
-                                 prices[tbl], weights,
-                                 base_lambda * lambda_scale, text_score,
-                                 is_luma, has_clip);
-        }
-        if (do_dering_refine) {
-          const float auto_dering =
-              Clamp(0.15f + 0.08f * std::max(0.0f, distance - 1.5f), 0.15f, 0.55f);
-          RefineGradientEdgeRinging(raw_cblock, cblock, qmc, qtable->quantval,
-                                    prices[tbl], weights,
-                                    base_lambda * lambda_scale, dc_only_penalty,
-                                    auto_dering, is_luma);
-        }
-        if (do_spatial_refine || do_dering_refine) {
-          prev_col_valid = false;
-        } else if (do_seam_refine) {
-          const float raw_dc =
-              128.0f + static_cast<float>(raw_cblock[0]) * (1.0f / 128.0f);
-          const float cur_dc =
-              128.0f + static_cast<float>(cblock[0]) *
-                           (static_cast<float>(qtable->quantval[0]) * 0.125f);
-          const bool raw_dc_only =
-              (!block_ac_energy.empty() && block_ac_energy[bidx] == 0.0f);
-          const bool cur_dc_only = AllAcZeroSIMD(cblock);
-          const bool has_left = (bx > 0 && prev_col_valid);
-          const bool has_top = (by > 0 && prev_row_valid[bx] != 0);
-
-          // Fast path for DC-only smooth chroma blocks: check the exact
-          // cross-seam discontinuity gate BEFORE materializing 64-float pixel
-          // planes or calling RefineGradientSeamBlock.
-          bool skip_seam = false;
-          if (raw_dc_only && cur_dc_only) {
-            if (!has_left && !has_top) {
-              skip_seam = true;
-            } else {
-              static constexpr float kMaxSeamJump = 14.0f;
-              int active_seam = 0;
-              float seam_err2 = 0.0f;
-              if (has_left) {
-                for (int y = 0; y < 8; ++y) {
-                  float diff = raw_dc - prev_col_orig_right[y];
-                  if (std::abs(diff) <= kMaxSeamJump) {
-                    float tgt = (0.75f * prev_col_rec_right[y] +
-                                 0.25f * prev_col_orig_right[y]) +
-                                diff;
-                    float e = cur_dc - tgt;
-                    seam_err2 += e * e;
-                    ++active_seam;
-                  }
-                }
-              }
-              if (has_top) {
-                const float* top_rec = &prev_row_rec_bot[bx * 8];
-                const float* top_orig = &prev_row_orig_bot[bx * 8];
-                for (int x = 0; x < 8; ++x) {
-                  float diff = raw_dc - top_orig[x];
-                  if (std::abs(diff) <= kMaxSeamJump) {
-                    float tgt = (0.75f * top_rec[x] + 0.25f * top_orig[x]) + diff;
-                    float e = cur_dc - tgt;
-                    seam_err2 += e * e;
-                    ++active_seam;
-                  }
-                }
-              }
-              if (active_seam < 3 ||
-                  seam_err2 < 0.50f * static_cast<float>(active_seam)) {
-                skip_seam = true;
-              }
-            }
-          }
-
-          if (skip_seam) {
-            const auto vrec = Set(df, cur_dc);
-            const auto vorig = Set(df, raw_dc);
-            for (size_t i = 0; i < 8; i += N) {
-              StoreU(vrec, df, prev_col_rec_right + i);
-              StoreU(vorig, df, prev_col_orig_right + i);
-              StoreU(vrec, df, &cur_row_rec_bot[bx * 8 + i]);
-              StoreU(vorig, df, &cur_row_orig_bot[bx * 8 + i]);
-            }
-          } else {
-            HWY_ALIGN float orig_px[DCTSIZE2];
-            HWY_ALIGN float rec_px[DCTSIZE2];
-            if (raw_dc_only) {
-              const auto vdc = Set(df, raw_dc);
-              for (size_t i = 0; i < DCTSIZE2; i += N) {
-                Store(vdc, df, orig_px + i);
-              }
-            } else {
-              float raw_dct[DCTSIZE2];
-              raw_dct[0] = raw_dc;
-              for (int z = 1; z < DCTSIZE2; ++z) {
-                raw_dct[kJPEGNaturalOrder[z]] =
-                    static_cast<float>(raw_cblock[z]) * (1.0f / 128.0f);
-              }
-              SeparableIdctFromNatural(raw_dct, orig_px);
-            }
-            if (cur_dc_only) {
-              const auto vdc = Set(df, cur_dc);
-              for (size_t i = 0; i < DCTSIZE2; i += N) {
-                Store(vdc, df, rec_px + i);
-              }
-            } else {
-              float cur_dct[DCTSIZE2];
-              cur_dct[0] = cur_dc;
-              for (int z = 1; z < DCTSIZE2; ++z) {
-                int k = kJPEGNaturalOrder[z];
-                cur_dct[k] = static_cast<float>(cblock[z]) *
-                             (static_cast<float>(qtable->quantval[k]) * 0.125f);
-              }
-              SeparableIdctFromNatural(cur_dct, rec_px);
-            }
-
-            if (has_left || has_top) {
-              RefineGradientSeamBlock(
-                  orig_px, rec_px, cblock, qtable->quantval, prices[tbl],
-                  weights, base_lambda * lambda_scale, has_left,
-                  prev_col_rec_right, prev_col_orig_right, has_top,
-                  &prev_row_rec_bot[bx * 8], &prev_row_orig_bot[bx * 8],
-                  /*seam_weight=*/3.5f);
-            }
-            for (int y = 0; y < 8; ++y) {
-              prev_col_rec_right[y] = rec_px[y * 8 + 7];
-              prev_col_orig_right[y] = orig_px[y * 8 + 7];
-            }
-            for (int x = 0; x < 8; ++x) {
-              cur_row_rec_bot[bx * 8 + x] = rec_px[7 * 8 + x];
-              cur_row_orig_bot[bx * 8 + x] = orig_px[7 * 8 + x];
-            }
-          }
-          prev_col_valid = true;
-          cur_row_valid[bx] = 1;
-        } else {
-          prev_col_valid = false;
+      const bool is_smooth_grad =
+          (!block_is_smooth.empty() && block_is_smooth[bidx] != 0 &&
+           text_score <= 0.05f);
+      const bool do_spatial_refine =
+          m->spatial_refine && (text_score > 0.05f || (is_luma && has_clip));
+      bool has_smooth_nbr = is_smooth_grad;
+      if (!has_smooth_nbr && !block_is_smooth.empty()) {
+        if ((bx > 0 && block_is_smooth[bidx - 1]) ||
+            (bx + 1 < w_blk_c && block_is_smooth[bidx + 1]) ||
+            (by > 0 && block_is_smooth[bidx - w_blk_c]) ||
+            (by + 1 < h_blk_c && block_is_smooth[bidx + w_blk_c])) {
+          has_smooth_nbr = true;
         }
       }
-      prev_row_rec_bot.swap(cur_row_rec_bot);
-      prev_row_orig_bot.swap(cur_row_orig_bot);
-      prev_row_valid.swap(cur_row_valid);
+      const bool do_dering_refine = m->spatial_refine && !do_spatial_refine &&
+                                    has_smooth_edge && has_smooth_nbr;
+      const bool do_seam_refine = allow_seam && m->spatial_refine && !is_luma &&
+                                  !do_spatial_refine && !do_dering_refine &&
+                                  is_smooth_grad;
+      int16_t raw_cblock[DCTSIZE2];
+      if (do_spatial_refine || do_dering_refine || do_seam_refine) {
+        memcpy(raw_cblock, cblock, DCTSIZE2 * sizeof(int16_t));
+      }
+
+      float lambda_scale = 1.0f;
+      if (use_aq && !block_ac_energy.empty()) {
+        if (block_ac_energy[bidx] < 1.0f || is_smooth_grad) {
+          lambda_scale *= 0.45f;
+        } else {
+          float norm_mask = block_raw_mask[bidx] / median_mask;
+          lambda_scale *= Clamp(0.65f + 0.35f * norm_mask, 0.45f, aq_hi_cap);
+        }
+      }
+      if (sharpyuv_luma) {
+        lambda_scale *= 0.88f;
+      }
+      if (is_luma) {
+        float block_y =
+            128.0f + static_cast<float>(cblock[0]) * (1.0f / 128.0f);
+        if (block_y < 64.0f) {
+          float shadow_t = Clamp((64.0f - block_y) / 64.0f, 0.0f, 1.0f);
+          lambda_scale *= (1.0f - 0.45f * shadow_t);
+        }
+      }
+      if (text_score > 0.0f) {
+        float target_ls = is_luma ? 0.85f : 0.95f;
+        if (lambda_scale > target_ls) {
+          lambda_scale += text_score * (target_ls - lambda_scale);
+        }
+      }
+
+      float dc_only_penalty = 0.0f;
+      if (m->wasserstein_quant && is_luma && !block_ac_energy.empty() &&
+          w_blk_c >= 2 && h_blk_c >= 2) {
+        size_t y_up = (by > 0) ? (by - 1) : 0;
+        size_t y_dn = (by + 1 < h_blk_c) ? (by + 1) : (h_blk_c - 1);
+        size_t x_l = (bx > 0) ? (bx - 1) : 0;
+        size_t x_r = (bx + 1 < w_blk_c) ? (bx + 1) : (w_blk_c - 1);
+        float nbr_e = 0.25f * (block_ac_energy[by * w_blk_c + x_l] +
+                               block_ac_energy[by * w_blk_c + x_r] +
+                               block_ac_energy[y_up * w_blk_c + bx] +
+                               block_ac_energy[y_dn * w_blk_c + bx]);
+        if (nbr_e > 4.0f) {
+          dc_only_penalty = 0.5f * Clamp((nbr_e - 4.0f) / 20.0f, 0.0f, 1.0f);
+        }
+      }
+
+      TrellisQuantizeBlock(cblock, qmc, prices[tbl], weights,
+                           base_lambda * lambda_scale, dc_only_penalty);
+
+      if (do_spatial_refine) {
+        RefineTextBlockSpatial(raw_cblock, cblock, qtable->quantval,
+                               prices[tbl], weights,
+                               base_lambda * lambda_scale, text_score, is_luma,
+                               has_clip);
+      }
+      if (do_dering_refine) {
+        const float auto_dering =
+            Clamp(0.15f + 0.08f * std::max(0.0f, distance - 1.5f), 0.15f,
+                  0.55f);
+        RefineGradientEdgeRinging(raw_cblock, cblock, qmc, qtable->quantval,
+                                  prices[tbl], weights,
+                                  base_lambda * lambda_scale, dc_only_penalty,
+                                  auto_dering, is_luma);
+      }
+      if (!allow_seam) {
+        return;
+      }
+      if (do_spatial_refine || do_dering_refine) {
+        prev_col_valid = false;
+      } else if (do_seam_refine) {
+        const float raw_dc =
+            128.0f + static_cast<float>(raw_cblock[0]) * (1.0f / 128.0f);
+        const float cur_dc =
+            128.0f + static_cast<float>(cblock[0]) *
+                         (static_cast<float>(qtable->quantval[0]) * 0.125f);
+        const bool raw_dc_only =
+            (!block_ac_energy.empty() && block_ac_energy[bidx] == 0.0f);
+        const bool cur_dc_only = AllAcZeroSIMD(cblock);
+        const bool has_left = (bx > 0 && prev_col_valid);
+        const bool has_top = (by > 0 && prev_row_valid_bx != 0);
+
+        bool skip_seam = false;
+        if (raw_dc_only && cur_dc_only) {
+          if (!has_left && !has_top) {
+            skip_seam = true;
+          } else {
+            static constexpr float kMaxSeamJump = 14.0f;
+            int active_seam = 0;
+            float seam_err2 = 0.0f;
+            if (has_left) {
+              for (int y = 0; y < 8; ++y) {
+                float diff = raw_dc - prev_col_orig_right[y];
+                if (std::abs(diff) <= kMaxSeamJump) {
+                  float tgt = (0.75f * prev_col_rec_right[y] +
+                               0.25f * prev_col_orig_right[y]) +
+                              diff;
+                  float e = cur_dc - tgt;
+                  seam_err2 += e * e;
+                  ++active_seam;
+                }
+              }
+            }
+            if (has_top) {
+              for (int x = 0; x < 8; ++x) {
+                float diff = raw_dc - prev_row_orig_bot_bx[x];
+                if (std::abs(diff) <= kMaxSeamJump) {
+                  float tgt = (0.75f * prev_row_rec_bot_bx[x] +
+                               0.25f * prev_row_orig_bot_bx[x]) +
+                              diff;
+                  float e = cur_dc - tgt;
+                  seam_err2 += e * e;
+                  ++active_seam;
+                }
+              }
+            }
+            if (active_seam < 3 ||
+                seam_err2 < 0.50f * static_cast<float>(active_seam)) {
+              skip_seam = true;
+            }
+          }
+        }
+
+        if (skip_seam) {
+          const auto vrec = Set(df, cur_dc);
+          const auto vorig = Set(df, raw_dc);
+          for (size_t i = 0; i < 8; i += N) {
+            StoreU(vrec, df, prev_col_rec_right + i);
+            StoreU(vorig, df, prev_col_orig_right + i);
+            StoreU(vrec, df, cur_row_rec_bot_bx + i);
+            StoreU(vorig, df, cur_row_orig_bot_bx + i);
+          }
+        } else {
+          HWY_ALIGN float orig_px[DCTSIZE2];
+          HWY_ALIGN float rec_px[DCTSIZE2];
+          if (raw_dc_only) {
+            const auto vdc = Set(df, raw_dc);
+            for (size_t i = 0; i < DCTSIZE2; i += N) {
+              Store(vdc, df, orig_px + i);
+            }
+          } else {
+            float raw_dct[DCTSIZE2];
+            raw_dct[0] = raw_dc;
+            for (int z = 1; z < DCTSIZE2; ++z) {
+              raw_dct[kJPEGNaturalOrder[z]] =
+                  static_cast<float>(raw_cblock[z]) * (1.0f / 128.0f);
+            }
+            SeparableIdctFromNatural(raw_dct, orig_px);
+          }
+          if (cur_dc_only) {
+            const auto vdc = Set(df, cur_dc);
+            for (size_t i = 0; i < DCTSIZE2; i += N) {
+              Store(vdc, df, rec_px + i);
+            }
+          } else {
+            float cur_dct[DCTSIZE2];
+            cur_dct[0] = cur_dc;
+            for (int z = 1; z < DCTSIZE2; ++z) {
+              int k = kJPEGNaturalOrder[z];
+              cur_dct[k] = static_cast<float>(cblock[z]) *
+                           (static_cast<float>(qtable->quantval[k]) * 0.125f);
+            }
+            SeparableIdctFromNatural(cur_dct, rec_px);
+          }
+
+          if (has_left || has_top) {
+            RefineGradientSeamBlock(
+                orig_px, rec_px, cblock, qtable->quantval, prices[tbl], weights,
+                base_lambda * lambda_scale, has_left, prev_col_rec_right,
+                prev_col_orig_right, has_top, prev_row_rec_bot_bx,
+                prev_row_orig_bot_bx,
+                /*seam_weight=*/3.5f);
+          }
+          for (int y = 0; y < 8; ++y) {
+            prev_col_rec_right[y] = rec_px[y * 8 + 7];
+            prev_col_orig_right[y] = orig_px[y * 8 + 7];
+          }
+          for (int x = 0; x < 8; ++x) {
+            cur_row_rec_bot_bx[x] = rec_px[7 * 8 + x];
+            cur_row_orig_bot_bx[x] = orig_px[7 * 8 + x];
+          }
+        }
+        prev_col_valid = true;
+        *cur_row_valid_bx = 1;
+      } else {
+        prev_col_valid = false;
+      }
+    };
+
+    const bool needs_causal_seam = (m->spatial_refine && !is_luma);
+    if (!needs_causal_seam) {
+      // Embarrassingly parallel across rows with dynamic chunking for load
+      // balancing across sparse/dense regions (bit-identical).
+      std::atomic<JDIMENSION> next_row(0);
+      pool.Run([&](size_t /*tid*/, size_t /*nt*/) {
+        static constexpr JDIMENSION kChunk = 8;
+        float dummy_col_r[8] = {};
+        float dummy_col_o[8] = {};
+        bool dummy_valid = false;
+        for (;;) {
+          JDIMENSION y0 = next_row.fetch_add(kChunk, std::memory_order_relaxed);
+          if (y0 >= comp->height_in_blocks) break;
+          JDIMENSION y1 = std::min<JDIMENSION>(y0 + kChunk,
+                                               comp->height_in_blocks);
+          for (JDIMENSION by = y0; by < y1; ++by) {
+            JBLOCKARRAY blocks = GetBlockRow(cinfo, c, by);
+            for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx) {
+              process_block(by, bx, &blocks[0][bx][0], /*allow_seam=*/false,
+                            dummy_col_r, dummy_col_o, dummy_valid, nullptr,
+                            nullptr, 0, nullptr, nullptr, nullptr);
+            }
+          }
+        }
+      });
+    } else if (num_threads == 1 || h_blk_c < 8 || w_blk_c < 64) {
+      // Sequential 1-row causal seam scan.
+      std::vector<float> prev_row_rec_bot(w_blk_c * 8, 0.0f);
+      std::vector<float> prev_row_orig_bot(w_blk_c * 8, 0.0f);
+      std::vector<uint8_t> prev_row_valid(w_blk_c, 0);
+      std::vector<float> cur_row_rec_bot(w_blk_c * 8, 0.0f);
+      std::vector<float> cur_row_orig_bot(w_blk_c * 8, 0.0f);
+      std::vector<uint8_t> cur_row_valid(w_blk_c, 0);
+      for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
+        JBLOCKARRAY blocks = GetBlockRow(cinfo, c, by);
+        float prev_col_rec_right[8] = {};
+        float prev_col_orig_right[8] = {};
+        bool prev_col_valid = false;
+        std::fill(cur_row_valid.begin(), cur_row_valid.end(), 0);
+        for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx) {
+          process_block(by, bx, &blocks[0][bx][0], /*allow_seam=*/true,
+                        prev_col_rec_right, prev_col_orig_right, prev_col_valid,
+                        &prev_row_rec_bot[bx * 8], &prev_row_orig_bot[bx * 8],
+                        prev_row_valid[bx], &cur_row_rec_bot[bx * 8],
+                        &cur_row_orig_bot[bx * 8], &cur_row_valid[bx]);
+        }
+        prev_row_rec_bot.swap(cur_row_rec_bot);
+        prev_row_orig_bot.swap(cur_row_orig_bot);
+        prev_row_valid.swap(cur_row_valid);
+      }
+    } else {
+      // Bit-identical 2D tiled wavefront for causal left+top seam refinement.
+      static constexpr size_t kStripW = 32;
+      const size_t bands = std::min<size_t>(num_threads, h_blk_c / 4);
+      const size_t num_strips = (w_blk_c + kStripW - 1) / kStripW;
+      std::vector<float> inter_rec_bot((bands - 1) * w_blk_c * 8, 0.0f);
+      std::vector<float> inter_orig_bot((bands - 1) * w_blk_c * 8, 0.0f);
+      std::vector<uint8_t> inter_valid((bands - 1) * w_blk_c, 0);
+      std::unique_ptr<std::atomic<size_t>[]> band_strip_done(
+          new std::atomic<size_t>[bands]);
+      for (size_t b = 0; b < bands; ++b) {
+        band_strip_done[b].store(0, std::memory_order_relaxed);
+      }
+
+      pool.Run([&](size_t tid, size_t /*nt*/) {
+        if (tid >= bands) return;
+        const size_t b = tid;
+        const JDIMENSION y0 =
+            static_cast<JDIMENSION>((static_cast<uint64_t>(h_blk_c) * b) /
+                                    bands);
+        const JDIMENSION y1 = static_cast<JDIMENSION>(
+            (static_cast<uint64_t>(h_blk_c) * (b + 1)) / bands);
+        const size_t band_h = y1 - y0;
+
+        std::vector<float> strip_right_rec(band_h * 8, 0.0f);
+        std::vector<float> strip_right_orig(band_h * 8, 0.0f);
+        std::vector<uint8_t> strip_right_valid(band_h, 0);
+        std::vector<float> prev_row_rec(kStripW * 8, 0.0f);
+        std::vector<float> prev_row_orig(kStripW * 8, 0.0f);
+        std::vector<uint8_t> prev_row_valid(kStripW, 0);
+        std::vector<float> cur_row_rec(kStripW * 8, 0.0f);
+        std::vector<float> cur_row_orig(kStripW * 8, 0.0f);
+        std::vector<uint8_t> cur_row_valid(kStripW, 0);
+
+        for (size_t s = 0; s < num_strips; ++s) {
+          const JDIMENSION x0 = static_cast<JDIMENSION>(s * kStripW);
+          const JDIMENSION x1 = static_cast<JDIMENSION>(
+              std::min<size_t>(x0 + kStripW, w_blk_c));
+          const size_t sw = x1 - x0;
+
+          if (b > 0) {
+            int spins = 0;
+            while (band_strip_done[b - 1].load(std::memory_order_acquire) <=
+                   s) {
+              if (++spins > 64) {
+                std::this_thread::yield();
+                spins = 0;
+              }
+            }
+            const size_t base = (b - 1) * w_blk_c + x0;
+            memcpy(prev_row_rec.data(), &inter_rec_bot[base * 8],
+                   sw * 8 * sizeof(float));
+            memcpy(prev_row_orig.data(), &inter_orig_bot[base * 8],
+                   sw * 8 * sizeof(float));
+            memcpy(prev_row_valid.data(), &inter_valid[base],
+                   sw * sizeof(uint8_t));
+          } else {
+            memset(prev_row_valid.data(), 0, sw * sizeof(uint8_t));
+          }
+
+          for (JDIMENSION by = y0; by < y1; ++by) {
+            const size_t ry = by - y0;
+            float prev_col_rec_right[8] = {};
+            float prev_col_orig_right[8] = {};
+            bool prev_col_valid = (s > 0 && strip_right_valid[ry] != 0);
+            if (prev_col_valid) {
+              memcpy(prev_col_rec_right, &strip_right_rec[ry * 8],
+                     8 * sizeof(float));
+              memcpy(prev_col_orig_right, &strip_right_orig[ry * 8],
+                     8 * sizeof(float));
+            }
+            memset(cur_row_valid.data(), 0, sw * sizeof(uint8_t));
+            JBLOCKARRAY blocks = GetBlockRow(cinfo, c, by);
+            for (JDIMENSION bx = x0; bx < x1; ++bx) {
+              const size_t sx = bx - x0;
+              process_block(by, bx, &blocks[0][bx][0], /*allow_seam=*/true,
+                            prev_col_rec_right, prev_col_orig_right,
+                            prev_col_valid, &prev_row_rec[sx * 8],
+                            &prev_row_orig[sx * 8], prev_row_valid[sx],
+                            &cur_row_rec[sx * 8], &cur_row_orig[sx * 8],
+                            &cur_row_valid[sx]);
+            }
+            prev_row_rec.swap(cur_row_rec);
+            prev_row_orig.swap(cur_row_orig);
+            prev_row_valid.swap(cur_row_valid);
+            strip_right_valid[ry] = prev_col_valid ? 1 : 0;
+            if (prev_col_valid) {
+              memcpy(&strip_right_rec[ry * 8], prev_col_rec_right,
+                     8 * sizeof(float));
+              memcpy(&strip_right_orig[ry * 8], prev_col_orig_right,
+                     8 * sizeof(float));
+            }
+          }
+
+          if (b + 1 < bands) {
+            const size_t base = b * w_blk_c + x0;
+            memcpy(&inter_rec_bot[base * 8], prev_row_rec.data(),
+                   sw * 8 * sizeof(float));
+            memcpy(&inter_orig_bot[base * 8], prev_row_orig.data(),
+                   sw * 8 * sizeof(float));
+            memcpy(&inter_valid[base], prev_row_valid.data(),
+                   sw * sizeof(uint8_t));
+            band_strip_done[b].store(s + 1, std::memory_order_release);
+          }
+        }
+      });
     }
   }
 }
