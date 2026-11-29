@@ -263,6 +263,7 @@ void QuantizeBlock(const float* dct, const float* qmc, float aq_strength,
 
   HWY_ALIGN float qval[DCTSIZE2];
   auto energy_vec = Zero(d);
+  uint64_t nz_nat = 0;
   for (size_t k = 0; k < DCTSIZE2; k += Lanes(d)) {
     const auto val = Load(d, dct + k);
     const auto q = Load(d, qmc + k);
@@ -271,9 +272,12 @@ void QuantizeBlock(const float* dct, const float* qmc, float aq_strength,
     energy_vec = Add(energy_vec, Mul(qv, qv));
     const auto zb_offset = Load(d, zero_bias_offset + k);
     const auto nzero_mask = Ge(Abs(qv), zb_offset);
+    nz_nat |= BitsFromMask(d, nzero_mask) << k;
     const auto ival = ConvertTo(di, IfThenElseZero(nzero_mask, Round(qv)));
     StoreQuantizedValue(ival, block + k);
   }
+  // Fast exit on DC-only blocks (skips horizontal reduction and 63-step scan).
+  if ((nz_nat & ~uint64_t{1}) == 0) return;
 
   // Total Block AC Energy Protection:
   // Compute sum of squared AC coefficients sum_{k=1..63} |qval_k|^2
@@ -488,39 +492,69 @@ JPEGLI_INLINE uint8_t ComputeTextBlockFlags(const float* JPEGLI_RESTRICT pixels,
 
   const float flat_eps = is_luma ? 2.5f : 2.0f;
   const float lap_eps = is_luma ? 3.5f : 2.5f;
+  const auto v_flat_eps = Set(df, flat_eps);
+  const auto v_lap_eps = Set(df, lap_eps);
+  const auto v_two = Set(df, 2.0f);
   int h_flat = 0;
   int v_flat = 0;
   int smooth_lap = 0;
-  float max_jump = 0.0f;
+  auto v_max_jump = Zero(df);
+
+  // Cache 8x8 block rows at offset +1 (blk[y][1..8]) with 1-element borders
+  // at [0] and [9] so left/right shifted SIMD loads never copy or go OOB.
+  HWY_ALIGN float blk[8][16];
   for (int y = 0; y < 8; ++y) {
     const float* row = pixels + y * stride;
-    for (int x = 0; x < 7; ++x) {
-      float d = std::abs(row[x + 1] - row[x]);
-      if (d <= flat_eps) ++h_flat;
-      if (d > max_jump) max_jump = d;
+    for (size_t x = 0; x < 8; x += N) {
+      StoreU(LoadU(df, row + x), df, blk[y] + 1 + x);
     }
+    blk[y][0] = blk[y][1];
+    blk[y][9] = blk[y][8];
+  }
+  alignas(32) static constexpr float kH7Mask[8] = {1, 1, 1, 1, 1, 1, 1, 0};
+  alignas(32) static constexpr float kH6Mask[8] = {0, 1, 1, 1, 1, 1, 1, 0};
+  const auto v_zero = Zero(df);
+  for (int y = 0; y < 8; ++y) {
+    const float* r = blk[y] + 1;
+    for (size_t x = 0; x < 8; x += N) {
+      const auto r0 = LoadU(df, r + x);
+      const auto r1 = LoadU(df, r + x + 1);
+      const auto hd = Mul(Abs(Sub(r1, r0)), Load(df, kH7Mask + x));
+      h_flat += static_cast<int>(CountTrue(df, Le(hd, v_flat_eps)));
+      v_max_jump = Max(v_max_jump, hd);
+    }
+    --h_flat;  // Exclude masked lane 7.
   }
   for (int y = 0; y < 7; ++y) {
-    const float* r0 = pixels + y * stride;
-    const float* r1 = pixels + (y + 1) * stride;
-    for (int x = 0; x < 8; ++x) {
-      float d = std::abs(r1[x] - r0[x]);
-      if (d <= flat_eps) ++v_flat;
-      if (d > max_jump) max_jump = d;
+    const float* r0 = blk[y] + 1;
+    const float* r1 = blk[y + 1] + 1;
+    for (size_t x = 0; x < 8; x += N) {
+      const auto vd = Abs(Sub(LoadU(df, r1 + x), LoadU(df, r0 + x)));
+      v_flat += static_cast<int>(CountTrue(df, Le(vd, v_flat_eps)));
+      v_max_jump = Max(v_max_jump, vd);
     }
   }
+  const float max_jump = GetLane(MaxOfLanes(df, v_max_jump));
+
   // 2nd-derivative (Laplacian) smoothness catches both flat areas and smooth
   // sloping gradients meeting a sharp edge or corner inside the 8x8 block.
   for (int y = 0; y < 8; ++y) {
-    const float* rm = pixels + (y > 0 ? y - 1 : 0) * stride;
-    const float* r0 = pixels + y * stride;
-    const float* rp = pixels + (y < 7 ? y + 1 : 7) * stride;
-    for (int x = 0; x < 8; ++x) {
-      float v = r0[x];
-      float lh = (x > 0 && x < 7) ? std::abs(r0[x - 1] - 2.0f * v + r0[x + 1])
-                                  : 0.0f;
-      float lv = (y > 0 && y < 7) ? std::abs(rm[x] - 2.0f * v + rp[x]) : 0.0f;
-      if (lh <= lap_eps && lv <= lap_eps) ++smooth_lap;
+    const float* rm = blk[y > 0 ? y - 1 : 0] + 1;
+    const float* r0 = blk[y] + 1;
+    const float* rp = blk[y < 7 ? y + 1 : 7] + 1;
+    const bool inner_y = (y > 0 && y < 7);
+    for (size_t x = 0; x < 8; x += N) {
+      const auto vc = LoadU(df, r0 + x);
+      const auto two_vc = Mul(v_two, vc);
+      const auto v_left = LoadU(df, r0 + x - 1);
+      const auto v_right = LoadU(df, r0 + x + 1);
+      const auto lh =
+          Mul(Abs(Sub(Add(v_left, v_right), two_vc)), Load(df, kH6Mask + x));
+      const auto lv =
+          inner_y ? Abs(Sub(Add(LoadU(df, rm + x), LoadU(df, rp + x)), two_vc))
+                  : v_zero;
+      smooth_lap += static_cast<int>(
+          CountTrue(df, And(Le(lh, v_lap_eps), Le(lv, v_lap_eps))));
     }
   }
   const float min_edge_jump = is_luma ? 24.0f : 16.0f;
