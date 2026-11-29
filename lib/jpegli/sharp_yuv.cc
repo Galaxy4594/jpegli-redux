@@ -24,24 +24,17 @@ namespace HWY_NAMESPACE {
 
 using hwy::HWY_NAMESPACE::Abs;
 using hwy::HWY_NAMESPACE::Add;
-using hwy::HWY_NAMESPACE::BitCast;
-using hwy::HWY_NAMESPACE::ConvertTo;
-using hwy::HWY_NAMESPACE::Div;
-using hwy::HWY_NAMESPACE::Floor;
 using hwy::HWY_NAMESPACE::IfThenElse;
 using hwy::HWY_NAMESPACE::Le;
-using hwy::HWY_NAMESPACE::LoadDup128;
 using hwy::HWY_NAMESPACE::LoadInterleaved2;
 using hwy::HWY_NAMESPACE::LoadU;
 using hwy::HWY_NAMESPACE::Max;
 using hwy::HWY_NAMESPACE::Min;
 using hwy::HWY_NAMESPACE::Mul;
 using hwy::HWY_NAMESPACE::MulAdd;
-using hwy::HWY_NAMESPACE::Rebind;
 using hwy::HWY_NAMESPACE::ReduceSum;
 using hwy::HWY_NAMESPACE::Set;
-using hwy::HWY_NAMESPACE::ShiftLeft;
-using hwy::HWY_NAMESPACE::ShiftRight;
+using hwy::HWY_NAMESPACE::Sqrt;
 using hwy::HWY_NAMESPACE::StoreInterleaved2;
 using hwy::HWY_NAMESPACE::StoreU;
 using hwy::HWY_NAMESPACE::Sub;
@@ -51,92 +44,33 @@ using hwy::HWY_NAMESPACE::Zero;
 using D = HWY_CAPPED(float, 8);
 constexpr D d;
 
-// Fast log2/exp2 approximations (same approach as adaptive_quantization.cc)
-template <size_t NP, size_t NQ, class DF, class V, typename T>
-HWY_INLINE V EvalRationalPoly(const DF df, const V x, const T (&p)[NP],
-                              const T (&q)[NQ]) {
-  constexpr size_t kDegP = NP / 4 - 1;
-  constexpr size_t kDegQ = NQ / 4 - 1;
-  auto yp = LoadDup128(df, &p[kDegP * 4]);
-  auto yq = LoadDup128(df, &q[kDegQ * 4]);
-  HWY_FENCE;
-  if (kDegP >= 1) yp = MulAdd(yp, x, LoadDup128(df, p + ((kDegP - 1) * 4)));
-  if (kDegQ >= 1) yq = MulAdd(yq, x, LoadDup128(df, q + ((kDegQ - 1) * 4)));
-  HWY_FENCE;
-  if (kDegP >= 2) yp = MulAdd(yp, x, LoadDup128(df, p + ((kDegP - 2) * 4)));
-  if (kDegQ >= 2) yq = MulAdd(yq, x, LoadDup128(df, q + ((kDegQ - 2) * 4)));
-  HWY_FENCE;
-  if (kDegP >= 3) yp = MulAdd(yp, x, LoadDup128(df, p + ((kDegP - 3) * 4)));
-  if (kDegQ >= 3) yq = MulAdd(yq, x, LoadDup128(df, q + ((kDegQ - 3) * 4)));
-  return Div(yp, yq);
-}
-
-// Fast base-2 logarithm. L1 error ~3.9E-6.
+// Fast FMA-only sRGB transfer approximations (zero vector divisions).
+// Degree-5 Chebyshev fit on [0.04045, 1.0]: max linear error 2.7e-5.
 template <class DF, class V>
-HWY_INLINE V FastLog2f(const DF df, V x) {
-  HWY_ALIGN const float p[4 * 3] = {HWY_REP4(-1.8503833400518310E-06f),
-                                    HWY_REP4(1.4287160470083755E+00f),
-                                    HWY_REP4(7.4245873327820566E-01f)};
-  HWY_ALIGN const float q[4 * 3] = {HWY_REP4(9.9032814277590719E-01f),
-                                    HWY_REP4(1.0096718572241148E+00f),
-                                    HWY_REP4(1.7409343003366853E-01f)};
-  const Rebind<int32_t, DF> di;
-  const auto x_bits = BitCast(di, x);
-  const auto exp_bits = Sub(x_bits, Set(di, 0x3f2aaaab));
-  const auto exp_shifted = ShiftRight<23>(exp_bits);
-  const auto mantissa = BitCast(df, Sub(x_bits, ShiftLeft<23>(exp_shifted)));
-  const auto exp_val = ConvertTo(df, exp_shifted);
-  return Add(EvalRationalPoly(df, Sub(mantissa, Set(df, 1.0f)), p, q), exp_val);
-}
-
-// Fast 2^x. Max relative error ~3e-7.
-template <class DF, class V>
-HWY_INLINE V FastPow2f(const DF df, V x) {
-  const Rebind<int32_t, DF> di;
-  auto floorx = Floor(x);
-  auto exp =
-      BitCast(df, ShiftLeft<23>(Add(ConvertTo(di, floorx), Set(di, 127))));
-  auto frac = Sub(x, floorx);
-  auto num = Add(frac, Set(df, 1.01749063e+01f));
-  num = MulAdd(num, frac, Set(df, 4.88687798e+01f));
-  num = MulAdd(num, frac, Set(df, 9.85506591e+01f));
-  num = Mul(num, exp);
-  auto den = MulAdd(frac, Set(df, 2.10242958e-01f), Set(df, -2.22328856e-02f));
-  den = MulAdd(den, frac, Set(df, -1.94414990e+01f));
-  den = MulAdd(den, frac, Set(df, 9.85506633e+01f));
-  return Div(num, den);
-}
-
-// Fast pow(x, p) = 2^(p * log2(x)) for x > 0.
-template <class DF, class V>
-HWY_INLINE V FastPowf(const DF df, V x, float power) {
-  return FastPow2f(df, Mul(FastLog2f(df, x), Set(df, power)));
-}
-
-// Highway SIMD gamma helpers using fast polynomial approximations
-template <class D, class V>
-HWY_INLINE V GammaToLinear_SIMD(D df, V v) {
-  auto v_zero = Set(df, 0.0f);
-  auto v_max = Set(df, 255.0f);
-  auto n = Mul(Min(Max(v, v_zero), v_max), Set(df, 1.0f / 255.0f));
+HWY_INLINE V GammaToLinear_SIMD(DF df, V v) {
+  auto n = Mul(Min(Max(v, Set(df, 0.0f)), Set(df, 255.0f)), Set(df, 1.0f / 255.0f));
   auto is_low = Le(n, Set(df, 0.04045f));
   auto low_val = Mul(n, Set(df, 1.0f / 12.92f));
-  // High path: ((n + 0.055) / 1.055) ^ 2.4
-  auto base = Mul(Add(n, Set(df, 0.055f)), Set(df, 1.0f / 1.055f));
-  base = Max(base, Set(df, 1e-6f));
-  auto high_val = FastPowf(df, base, 2.4f);
+  auto p = MulAdd(Set(df, 0.0562419f), n, Set(df, -0.2319375f));
+  p = MulAdd(p, n, Set(df, 0.6027651f));
+  p = MulAdd(p, n, Set(df, 0.5422980f));
+  p = MulAdd(p, n, Set(df, 0.0296149f));
+  auto high_val = MulAdd(p, n, Set(df, 0.0010332f));
   return IfThenElse(is_low, low_val, high_val);
 }
 
-template <class D, class V>
-HWY_INLINE V LinearToGamma_SIMD(D df, V v) {
-  v = Max(v, Set(df, 0.0f));
+// Degree-5 Chebyshev fit in t = v^(1/4) on [0.0031308, 1.0]: max error 0.002/255.
+template <class DF, class V>
+HWY_INLINE V LinearToGamma_SIMD(DF df, V v) {
+  v = Min(Max(v, Set(df, 0.0f)), Set(df, 1.0f));
   auto is_low = Le(v, Set(df, 0.0031308f));
   auto low_val = Mul(v, Set(df, 12.92f * 255.0f));
-  auto v_safe = Max(v, Set(df, 1e-6f));
-  auto p = FastPowf(df, v_safe, 1.0f / 2.4f);
-  auto high_val =
-      Mul(Sub(Mul(p, Set(df, 1.055f)), Set(df, 0.055f)), Set(df, 255.0f));
+  auto t = Sqrt(Sqrt(v));
+  auto p = MulAdd(Set(df, -16.672062f), t, Set(df, 71.647619f));
+  p = MulAdd(p, t, Set(df, -144.683873f));
+  p = MulAdd(p, t, Set(df, 318.693893f));
+  p = MulAdd(p, t, Set(df, 41.691351f));
+  auto high_val = MulAdd(p, t, Set(df, -15.678251f));
   return IfThenElse(is_low, low_val, high_val);
 }
 
@@ -374,70 +308,61 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
                      best_cr_ws->Row(actual_down_height + 1));
   }
 
-  // Read pre-transform sRGB directly (if available) or convert from YCbCr.
-  for (size_t y = 0; y < iMCU_height; ++y) {
-    const float* row_y = m->smooth_input[0]->Row(y0 + y);
-    const float* row_cb =
-        have_rgb_input ? nullptr : m->smooth_input[1]->Row(y0 + y);
-    const float* row_cr =
-        have_rgb_input ? nullptr : m->smooth_input[2]->Row(y0 + y);
-    const float* row_r = have_rgb_input ? m->input_rgb[0].Row(y0 + y) : nullptr;
-    const float* row_g = have_rgb_input ? m->input_rgb[1].Row(y0 + y) : nullptr;
-    const float* row_b = have_rgb_input ? m->input_rgb[2].Row(y0 + y) : nullptr;
-    float* ty_out = target_y_ws->Row(y);
-    float* by_out = best_y_ws->Row(y);
-    float* lr_out = lin_r_ws->Row(y);
-    float* lg_out = lin_g_ws->Row(y);
-    float* lb_out = lin_b_ws->Row(y);
+  // Fused initial pass: read 2 rows at a time into L1/L2-hot lin_r/g/b[0..1],
+  // compute target_y and best_y, and immediately box-downsample to target_cb/cr.
+  for (size_t y = 0; y < down_height; ++y) {
+    for (size_t iy = 0; iy < 2; ++iy) {
+      const size_t yy = y * 2 + iy;
+      const float* row_y = m->smooth_input[0]->Row(y0 + yy);
+      const float* row_cb =
+          have_rgb_input ? nullptr : m->smooth_input[1]->Row(y0 + yy);
+      const float* row_cr =
+          have_rgb_input ? nullptr : m->smooth_input[2]->Row(y0 + yy);
+      const float* row_r =
+          have_rgb_input ? m->input_rgb[0].Row(y0 + yy) : nullptr;
+      const float* row_g =
+          have_rgb_input ? m->input_rgb[1].Row(y0 + yy) : nullptr;
+      const float* row_b =
+          have_rgb_input ? m->input_rgb[2].Row(y0 + yy) : nullptr;
+      float* ty_out = target_y_ws->Row(yy);
+      float* by_out = best_y_ws->Row(yy);
+      float* lr_out = lin_r_ws->Row(iy);
+      float* lg_out = lin_g_ws->Row(iy);
+      float* lb_out = lin_b_ws->Row(iy);
 
-    size_t x = 0;
-    for (; x + N <= xsize_padded; x += N) {
-      auto py = LoadU(d, row_y + x);
-      decltype(py) r;
-      decltype(py) g;
-      decltype(py) b;
-      if (have_rgb_input) {
-        r = LoadU(d, row_r + x);
-        g = LoadU(d, row_g + x);
-        b = LoadU(d, row_b + x);
-      } else {
-        auto pcb = LoadU(d, row_cb + x);
-        auto pcr = LoadU(d, row_cr + x);
-        YCbCrToRGB_SIMD(d, py, pcb, pcr, &r, &g, &b);
+      for (size_t x = 0; x + N <= xsize_padded; x += N) {
+        auto py = LoadU(d, row_y + x);
+        decltype(py) r, g, b;
+        if (have_rgb_input) {
+          r = LoadU(d, row_r + x);
+          g = LoadU(d, row_g + x);
+          b = LoadU(d, row_b + x);
+        } else {
+          auto pcb = LoadU(d, row_cb + x);
+          auto pcr = LoadU(d, row_cr + x);
+          YCbCrToRGB_SIMD(d, py, pcb, pcr, &r, &g, &b);
+        }
+        auto lin_r = GammaToLinear_SIMD(d, r);
+        auto lin_g = GammaToLinear_SIMD(d, g);
+        auto lin_b = GammaToLinear_SIMD(d, b);
+        auto lin_y = TempLuma_SIMD(d, lin_r, lin_g, lin_b);
+        auto t_y = LinearToGamma_SIMD(d, lin_y);
+        StoreU(t_y, d, ty_out + x);
+        StoreU(py, d, by_out + x);
+        StoreU(lin_r, d, lr_out + x);
+        StoreU(lin_g, d, lg_out + x);
+        StoreU(lin_b, d, lb_out + x);
       }
-
-      auto lin_r = GammaToLinear_SIMD(d, r);
-      auto lin_g = GammaToLinear_SIMD(d, g);
-      auto lin_b = GammaToLinear_SIMD(d, b);
-
-      auto lin_y = TempLuma_SIMD(d, lin_r, lin_g, lin_b);
-      auto t_y = LinearToGamma_SIMD(d, lin_y);
-
-      StoreU(t_y, d, ty_out + x);
-      StoreU(py, d, by_out + x);
-      StoreU(lin_r, d, lr_out + x);
-      StoreU(lin_g, d, lg_out + x);
-      StoreU(lin_b, d, lb_out + x);
     }
-  }
-
-  // Box-average downsample of linear RGB to target Cb/Cr.
-  for (size_t y = 0; y < actual_down_height; ++y) {
-    const float* r0 = lin_r_ws->Row(y * 2 + 0);
-    const float* g0 = lin_g_ws->Row(y * 2 + 0);
-    const float* b0 = lin_b_ws->Row(y * 2 + 0);
-    const float* r1 = lin_r_ws->Row(y * 2 + 1);
-    const float* g1 = lin_g_ws->Row(y * 2 + 1);
-    const float* b1 = lin_b_ws->Row(y * 2 + 1);
-    float* dcb = target_cb_ws->Row(y);
-    float* dcr = target_cr_ws->Row(y);
-
-    BoxDownsampleRow(r0, g0, b0, r1, g1, b1, down_width, dcb, dcr);
-
-    // Initialize best_cb/cr at offset +1 (row 0 = top halo,
-    // row actual_down_height + 1 = bottom halo).
-    memcpy(best_cb_ws->Row(y + 1), dcb, down_width * sizeof(float));
-    memcpy(best_cr_ws->Row(y + 1), dcr, down_width * sizeof(float));
+    if (y < actual_down_height) {
+      float* dcb = target_cb_ws->Row(y);
+      float* dcr = target_cr_ws->Row(y);
+      BoxDownsampleRow(lin_r_ws->Row(0), lin_g_ws->Row(0), lin_b_ws->Row(0),
+                       lin_r_ws->Row(1), lin_g_ws->Row(1), lin_b_ws->Row(1),
+                       down_width, dcb, dcr);
+      memcpy(best_cb_ws->Row(y + 1), dcb, down_width * sizeof(float));
+      memcpy(best_cr_ws->Row(y + 1), dcr, down_width * sizeof(float));
+    }
   }
 
   // Distance-aware Chroma update damping: at high quality (distance <= 1.2)
@@ -455,6 +380,7 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
   const auto vmax = Set(d, 255.0f);
   float prev_diff_y_sum = 1e30f;
   const float diff_y_threshold = 3.0f * high_size;
+  const float iter0_threshold = 0.25f * high_size;
 
   for (int iter = 0; iter < 4; ++iter) {
     float diff_y_sum = 0.0f;
@@ -477,36 +403,32 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
       best_cr_ws->PadRow(r, down_width, 1);
     }
 
-    // Pass 1: Upsample current best_cb/cr using top/bottom halo neighbors
+    // Fused 2-row-pair pass: keep up_cb/cr[0..1] and lin_r/g/b[0..1] L1/L2-hot.
+    // Store updated chroma into err_cb/cr_ws[y] so best_cb/cr_ws[y+1] stays
+    // unmodified for the next row's tent upsample.
     for (size_t y = 0; y < actual_down_height; ++y) {
       TentUpsampleRow(best_cb_ws->Row(y), best_cb_ws->Row(y + 1),
-                      best_cb_ws->Row(y + 2), down_width, up_cb_ws->Row(y * 2),
-                      up_cb_ws->Row(y * 2 + 1));
+                      best_cb_ws->Row(y + 2), down_width, up_cb_ws->Row(0),
+                      up_cb_ws->Row(1));
       TentUpsampleRow(best_cr_ws->Row(y), best_cr_ws->Row(y + 1),
-                      best_cr_ws->Row(y + 2), down_width, up_cr_ws->Row(y * 2),
-                      up_cr_ws->Row(y * 2 + 1));
-    }
+                      best_cr_ws->Row(y + 2), down_width, up_cr_ws->Row(0),
+                      up_cr_ws->Row(1));
 
-    // Pass 2: Evaluate Y and Prepare for Chroma update
-    for (size_t y = 0; y < actual_down_height; ++y) {
       for (int iy = 0; iy < 2; ++iy) {
         size_t yy = y * 2 + iy;
         float* row_best_y = best_y_ws->Row(yy);
-        const float* row_up_cb = up_cb_ws->Row(yy);
-        const float* row_up_cr = up_cr_ws->Row(yy);
+        const float* row_up_cb = up_cb_ws->Row(iy);
+        const float* row_up_cr = up_cr_ws->Row(iy);
         const float* row_target_y = target_y_ws->Row(yy);
-        float* row_lin_r = lin_r_ws->Row(yy);
-        float* row_lin_g = lin_g_ws->Row(yy);
-        float* row_lin_b = lin_b_ws->Row(yy);
+        float* row_lin_r = lin_r_ws->Row(iy);
+        float* row_lin_g = lin_g_ws->Row(iy);
+        float* row_lin_b = lin_b_ws->Row(iy);
 
-        size_t x = 0;
-        for (; x + N <= xsize_padded; x += N) {
+        for (size_t x = 0; x + N <= xsize_padded; x += N) {
           auto py = LoadU(d, row_best_y + x);
           auto ucb = LoadU(d, row_up_cb + x);
           auto ucr = LoadU(d, row_up_cr + x);
-          Vec<D> r;
-          Vec<D> g;
-          Vec<D> b;
+          Vec<D> r, g, b;
           YCbCrToRGB_SIMD(d, py, ucb, ucr, &r, &g, &b);
           auto lin_r = GammaToLinear_SIMD(d, r);
           auto lin_g = GammaToLinear_SIMD(d, g);
@@ -523,20 +445,18 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
         }
       }
 
-      float* row_best_cb = best_cb_ws->Row(y + 1);
-      float* row_best_cr = best_cr_ws->Row(y + 1);
+      const float* row_best_cb = best_cb_ws->Row(y + 1);
+      const float* row_best_cr = best_cr_ws->Row(y + 1);
       float* row_err_cb = err_cb_ws->Row(y);
       float* row_err_cr = err_cr_ws->Row(y);
-      float* row_tgt_cb = target_cb_ws->Row(y);
-      float* row_tgt_cr = target_cr_ws->Row(y);
+      const float* row_tgt_cb = target_cb_ws->Row(y);
+      const float* row_tgt_cr = target_cr_ws->Row(y);
 
-      BoxDownsampleRow(lin_r_ws->Row(y * 2 + 0), lin_g_ws->Row(y * 2 + 0),
-                       lin_b_ws->Row(y * 2 + 0), lin_r_ws->Row(y * 2 + 1),
-                       lin_g_ws->Row(y * 2 + 1), lin_b_ws->Row(y * 2 + 1),
+      BoxDownsampleRow(lin_r_ws->Row(0), lin_g_ws->Row(0), lin_b_ws->Row(0),
+                       lin_r_ws->Row(1), lin_g_ws->Row(1), lin_b_ws->Row(1),
                        down_width, row_err_cb, row_err_cr);
 
-      size_t x = 0;
-      for (; x + N <= down_width; x += N) {
+      for (size_t x = 0; x + N <= down_width; x += N) {
         auto bcb = LoadU(d, row_best_cb + x);
         auto bcr = LoadU(d, row_best_cr + x);
         auto tcb = LoadU(d, row_tgt_cb + x);
@@ -545,12 +465,19 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
         auto dcr = LoadU(d, row_err_cr + x);
         auto ncb = Min(Max(MulAdd(vstep, Sub(tcb, dcb), bcb), vmin), vmax);
         auto ncr = Min(Max(MulAdd(vstep, Sub(tcr, dcr), bcr), vmin), vmax);
-        StoreU(ncb, d, row_best_cb + x);
-        StoreU(ncr, d, row_best_cr + x);
+        StoreU(ncb, d, row_err_cb + x);
+        StoreU(ncr, d, row_err_cr + x);
       }
+    }
+    for (size_t y = 0; y < actual_down_height; ++y) {
+      memcpy(best_cb_ws->Row(y + 1), err_cb_ws->Row(y),
+             down_width * sizeof(float));
+      memcpy(best_cr_ws->Row(y + 1), err_cr_ws->Row(y),
+             down_width * sizeof(float));
     }
     diff_y_sum += ReduceSum(d, acc_y);
 
+    if (iter == 0 && diff_y_sum < iter0_threshold) break;
     if (iter > 0 &&
         (diff_y_sum < diff_y_threshold || diff_y_sum > prev_diff_y_sum))
       break;
