@@ -24,6 +24,167 @@
 #include "lib/jpegli/memory_manager.h"
 #include "lib/jpegli/quant.h"
 
+#ifndef JPEGLI_ENCODE_FINISH_SHARED_
+#define JPEGLI_ENCODE_FINISH_SHARED_
+namespace jpegli {
+namespace {
+
+inline float Clamp(float val, float minval, float maxval) {
+  return std::max(minval, std::min(maxval, val));
+}
+
+inline int Ctz64(uint64_t x) {
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_ARM64))
+  unsigned long idx = 0;
+  _BitScanForward64(&idx, x);
+  return static_cast<int>(idx);
+#elif defined(__GNUC__) || defined(__clang__)
+  return __builtin_ctzll(x);
+#else
+  int n = 0;
+  while ((x & 1ULL) == 0) {
+    x >>= 1;
+    ++n;
+  }
+  return n;
+#endif
+}
+
+inline int Clz64(uint64_t x) {
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_ARM64))
+  unsigned long idx = 0;
+  _BitScanReverse64(&idx, x);
+  return 63 - static_cast<int>(idx);
+#elif defined(__GNUC__) || defined(__clang__)
+  return __builtin_clzll(x);
+#else
+  int n = 0;
+  while ((x & (1ULL << 63)) == 0) {
+    x <<= 1;
+    ++n;
+  }
+  return n;
+#endif
+}
+
+inline int SizeOfLevel(int level) {
+  // JPEG magnitude category for |level| > 0, clamped to 1..15.
+  uint32_t v = static_cast<uint32_t>(level);
+#if defined(_MSC_VER) && !defined(__clang__)
+  unsigned long idx = 0;
+  _BitScanReverse(&idx, v);
+  int s = static_cast<int>(idx) + 1;
+#elif defined(__GNUC__) || defined(__clang__)
+  int s = 32 - __builtin_clz(v);
+#else
+  int s = 0;
+  while (v > 0) {
+    v >>= 1;
+    ++s;
+  }
+#endif
+  return std::min(s, 15);
+}
+
+struct AcPrices {
+  float symbol[256];
+  // Precomputed L1-resident lookup for Nonzero(run, size) =
+  // (run >> 4) * Zrl() + symbol[((run & 15) << 4) | size] + size.
+  float nz_cost[64][16];
+
+  void BuildFromFrequencies(const uint32_t freq[257]) {
+    uint32_t smoothed[257];
+    for (int s = 0; s < 256; ++s) {
+      smoothed[s] = std::max<uint32_t>(freq[s], 1u);
+    }
+    smoothed[256] = 1u;  // Pseudo-symbol for all-1s code.
+    uint8_t depth[257] = {};
+    CreateHuffmanTree(smoothed, 257, 16, depth);
+    for (int s = 0; s < 256; ++s) {
+      symbol[s] = static_cast<float>(depth[s] > 0 ? depth[s] : 16);
+    }
+    const float zrl = symbol[0xF0];
+    for (int run = 0; run < 64; ++run) {
+      const float zrl_cost = static_cast<float>(run >> 4) * zrl;
+      const int run_hi = (run & 15) << 4;
+      nz_cost[run][0] = 0.0f;
+      for (int size = 1; size < 16; ++size) {
+        nz_cost[run][size] =
+            zrl_cost + symbol[run_hi | size] + static_cast<float>(size);
+      }
+    }
+  }
+
+  inline float Eob() const { return symbol[0x00]; }
+  inline float Zrl() const { return symbol[0xF0]; }
+
+  inline float Nonzero(int run, int size) const { return nz_cost[run][size]; }
+};
+
+// Separable 8x8 IDCT basis matching TransformFromPixels in dct-inl.h.
+alignas(32) static constexpr float kSpatialIdctBasis[8][8] = {
+    {1.000000f,  1.000000f,  1.000000f,  1.000000f,  1.000000f,  1.000000f,  1.000000f,  1.000000f},
+    {1.387039f,  1.175876f,  0.785695f,  0.275899f, -0.275899f, -0.785695f, -1.175876f, -1.387039f},
+    {1.306563f,  0.541196f, -0.541196f, -1.306563f, -1.306563f, -0.541196f,  0.541196f,  1.306563f},
+    {1.175876f, -0.275899f, -1.387039f, -0.785695f,  0.785695f,  1.387039f,  0.275899f, -1.175876f},
+    {1.000000f, -1.000000f, -1.000000f,  1.000000f,  1.000000f, -1.000000f, -1.000000f,  1.000000f},
+    {0.785695f, -1.387039f,  0.275899f,  1.175876f, -1.175876f, -0.275899f,  1.387039f, -0.785695f},
+    {0.541196f, -1.306563f,  1.306563f, -0.541196f, -0.541196f,  1.306563f, -1.306563f,  0.541196f},
+    {0.275899f, -0.785695f,  1.175876f, -1.387039f,  1.387039f, -1.175876f,  0.785695f, -0.275899f},
+};
+
+struct SpatialBasisTable {
+  // basis[z][y*8 + x] for zigzag index z = 0..63, 32-byte aligned for AVX2.
+  alignas(32) float basis[DCTSIZE2][DCTSIZE2];
+  alignas(32) float basis_norm2[DCTSIZE2];
+  alignas(32) float ac_mask[DCTSIZE2];
+  alignas(32) float hf_mask[DCTSIZE2];
+  alignas(32) float diag_mask[DCTSIZE2];
+
+  SpatialBasisTable() {
+    for (int z = 0; z < DCTSIZE2; ++z) {
+      int k = kJPEGNaturalOrder[z];
+      int v = k >> 3;
+      int u = k & 7;
+      float n2 = 0.0f;
+      for (int y = 0; y < 8; ++y) {
+        float bv = kSpatialIdctBasis[v][y];
+        for (int x = 0; x < 8; ++x) {
+          float val = bv * kSpatialIdctBasis[u][x];
+          basis[z][y * 8 + x] = val;
+          n2 += val * val;
+        }
+      }
+      basis_norm2[z] = n2;
+      ac_mask[z] = (z >= 1) ? 1.0f : 0.0f;
+      hf_mask[z] = (z >= 6) ? 1.0f : 0.0f;
+      diag_mask[z] = (z >= 1 && v >= 2 && u >= 2) ? 1.0f : 0.0f;
+    }
+  }
+};
+
+const SpatialBasisTable& GetSpatialBasis() {
+  static const SpatialBasisTable kTable;
+  return kTable;
+}
+
+// Precomputed Sobolev H^-1 / 2-Wasserstein radial transport weights
+// in natural order: 1 / sqrt(1 + 0.10 * (u^2 + v^2)).
+static constexpr float kTransportW[DCTSIZE2] = {
+    1.0000000f, 0.9534626f, 0.8451543f, 0.7254763f, 0.6201737f, 0.5345225f, 0.4662524f, 0.4116935f,
+    0.9534626f, 0.9128709f, 0.8164966f, 0.7071068f, 0.6085806f, 0.5270463f, 0.4612656f, 0.4082483f,
+    0.8451543f, 0.8164966f, 0.7453560f, 0.6593805f, 0.5773503f, 0.5063697f, 0.4472136f, 0.3984095f,
+    0.7254763f, 0.7071068f, 0.6593805f, 0.5976143f, 0.5345225f, 0.4767313f, 0.4264014f, 0.3834825f,
+    0.6201737f, 0.6085806f, 0.5773503f, 0.5345225f, 0.4879500f, 0.4428074f, 0.4016097f, 0.3651484f,
+    0.5345225f, 0.5270463f, 0.5063697f, 0.4767313f, 0.4428074f, 0.4082483f, 0.3752933f, 0.3450328f,
+    0.4662524f, 0.4612656f, 0.4472136f, 0.4264014f, 0.4016097f, 0.3752933f, 0.3492151f, 0.3244428f,
+    0.4116935f, 0.4082483f, 0.3984095f, 0.3834825f, 0.3651484f, 0.3450328f, 0.3244428f, 0.3042903f,
+};
+
+}  // namespace
+}  // namespace jpegli
+#endif  // JPEGLI_ENCODE_FINISH_SHARED_
+
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "lib/jpegli/encode_finish.cc"
 #include <hwy/foreach_target.h>
@@ -144,195 +305,56 @@ void ReQuantizeCoeffs(j_compress_ptr cinfo) {
   }
 }
 
-// NOLINTNEXTLINE(google-readability-namespace-comments)
-}  // namespace HWY_NAMESPACE
-}  // namespace jpegli
-HWY_AFTER_NAMESPACE();
 
-#if HWY_ONCE
-namespace jpegli {
-namespace {
-HWY_EXPORT(ComputePSNR);
-HWY_EXPORT(ReQuantizeCoeffs);
-
-void ReQuantizeCoeffs(j_compress_ptr cinfo) {
-  HWY_DYNAMIC_DISPATCH(ReQuantizeCoeffs)(cinfo);
-}
-
-float ComputePSNR(j_compress_ptr cinfo, int sampling) {
-  return HWY_DYNAMIC_DISPATCH(ComputePSNR)(cinfo, sampling);
-}
-
-void UpdateDistance(j_compress_ptr cinfo, float distance) {
-  cinfo->master->distance = distance;
-  float distances[NUM_QUANT_TBLS] = {distance, distance, distance};
-  SetQuantMatrices(cinfo, distances, /*add_two_chroma_tables=*/true);
-}
-
-float Clamp(float val, float minval, float maxval) {
-  return std::max(minval, std::min(maxval, val));
-}
-
-#define PSNR_SEARCH_DBG 0
-
-float FindDistanceForPSNR(j_compress_ptr cinfo) {
-  constexpr int kMaxIters = 20;
-  const float psnr_target = cinfo->master->psnr_target;
-  const float tolerance = cinfo->master->psnr_tolerance;
-  const float min_dist = cinfo->master->min_distance;
-  const float max_dist = cinfo->master->max_distance;
-  float d = Clamp(1.0f, min_dist, max_dist);
-  for (int sampling : {4, 1}) {
-    float best_diff = std::numeric_limits<float>::max();
-    float best_distance = 0.0f;
-    float best_psnr = 0.0;
-    float dmin = min_dist;
-    float dmax = max_dist;
-    bool found_lower_bound = false;
-    bool found_upper_bound = false;
-    for (int i = 0; i < kMaxIters; ++i) {
-      UpdateDistance(cinfo, d);
-      float psnr = ComputePSNR(cinfo, sampling);
-      if (psnr > psnr_target) {
-        dmin = d;
-        found_lower_bound = true;
-      } else {
-        dmax = d;
-        found_upper_bound = true;
-      }
-#if (PSNR_SEARCH_DBG > 1)
-      printf("sampling %d iter %2d d %7.4f psnr %.2f", sampling, i, d, psnr);
-      if (found_upper_bound && found_lower_bound) {
-        printf("    d-interval: [ %7.4f .. %7.4f ]", dmin, dmax);
-      }
-      printf("\n");
-#endif
-      float diff = std::abs(psnr - psnr_target);
-      if (diff < best_diff) {
-        best_diff = diff;
-        best_distance = d;
-        best_psnr = psnr;
-      }
-      if (diff < tolerance * psnr_target || dmin == dmax) {
-        break;
-      }
-      if (!found_lower_bound || !found_upper_bound) {
-        d *= std::exp(0.15f * (psnr - psnr_target));
-      } else {
-        d = 0.5f * (dmin + dmax);
-      }
-      d = Clamp(d, min_dist, max_dist);
-    }
-    d = best_distance;
-    if (sampling == 1 && PSNR_SEARCH_DBG) {
-      printf("Final PSNR %.2f at distance %.4f\n", best_psnr, d);
-    } else {
-      (void)best_psnr;
-    }
+// Fast SIMD check whether all AC coefficients cblock[1..63] are zero.
+HWY_INLINE bool AllAcZeroSIMD(const int16_t* cblock) {
+  const HWY_CAPPED(int16_t, 16) d16;
+  const size_t N = Lanes(d16);
+  const auto zero = Zero(d16);
+  uint64_t nz = 0;
+  for (size_t k = 0; k < DCTSIZE2; k += N) {
+    nz |= BitsFromMask(d16, Ne(LoadU(d16, cblock + k), zero)) << k;
   }
-  return d;
+  return (nz & ~uint64_t{1}) == 0;
 }
-
-}  // namespace
-
-void QuantizetoPSNR(j_compress_ptr cinfo) {
-  float distance = FindDistanceForPSNR(cinfo);
-  UpdateDistance(cinfo, distance);
-  ReQuantizeCoeffs(cinfo);
-}
-
-namespace {
-
-inline int Ctz64(uint64_t x) {
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
-  unsigned long idx = 0;
-  _BitScanForward64(&idx, x);
-  return static_cast<int>(idx);
-#elif defined(__GNUC__) || defined(__clang__)
-  return __builtin_ctzll(x);
-#else
-  int n = 0;
-  while ((x & 1ULL) == 0) {
-    x >>= 1;
-    ++n;
-  }
-  return n;
-#endif
-}
-
-inline int SizeOfLevel(int level) {
-  // JPEG magnitude category for |level| > 0, clamped to 1..15.
-  uint32_t v = static_cast<uint32_t>(level);
-#if defined(_MSC_VER)
-  unsigned long idx = 0;
-  _BitScanReverse(&idx, v);
-  int s = static_cast<int>(idx) + 1;
-#elif defined(__GNUC__) || defined(__clang__)
-  int s = 32 - __builtin_clz(v);
-#else
-  int s = 0;
-  while (v > 0) {
-    v >>= 1;
-    ++s;
-  }
-#endif
-  return std::min(s, 15);
-}
-
-struct AcPrices {
-  float symbol[256];
-
-  void BuildFromFrequencies(const uint32_t freq[257]) {
-    uint32_t smoothed[257];
-    for (int s = 0; s < 256; ++s) {
-      smoothed[s] = std::max<uint32_t>(freq[s], 1u);
-    }
-    smoothed[256] = 1u;  // Pseudo-symbol for all-1s code.
-    uint8_t depth[257] = {};
-    CreateHuffmanTree(smoothed, 257, 16, depth);
-    for (int s = 0; s < 256; ++s) {
-      symbol[s] = static_cast<float>(depth[s] > 0 ? depth[s] : 16);
-    }
-  }
-
-  inline float Eob() const { return symbol[0x00]; }
-  inline float Zrl() const { return symbol[0xF0]; }
-
-  inline float Nonzero(int run, int size) const {
-    return static_cast<float>(run >> 4) * Zrl() +
-           symbol[((run & 15) << 4) | size] + static_cast<float>(size);
-  }
-};
 
 // Accumulate JPEG AC symbol frequencies for a plain-rounded block (zigzag).
-void AccumulatePlainAcHistogram(const int16_t* cblock, const float* qmc,
+void AccumulatePlainAcHistogram(const int16_t* JPEGLI_RESTRICT cblock,
+                                const float* JPEGLI_RESTRICT qmc,
                                 uint32_t freq[257]) {
-  int last = 0;
-  int levels[DCTSIZE2];
-  for (int z = 1; z < DCTSIZE2; ++z) {
-    float x = static_cast<float>(cblock[z]) * qmc[z];
-    int q = static_cast<int>(std::fabs(x) + 0.5f);
-    levels[z] = q;
-    if (q != 0) last = z;
+  const HWY_CAPPED(float, 8) df;
+  const Rebind<int32_t, decltype(df)> di32;
+  const Rebind<int16_t, decltype(df)> di16;
+  const size_t N = Lanes(df);
+  const auto vhalf = Set(df, 0.5f);
+  HWY_ALIGN int32_t levels[DCTSIZE2];
+  uint64_t nz = 0;
+  for (size_t z = 0; z < DCTSIZE2; z += N) {
+    const auto x = Mul(ConvertTo(df, PromoteTo(di32, LoadU(di16, cblock + z))),
+                       LoadU(df, qmc + z));
+    const auto ax = Abs(x);
+    const auto m = Ge(ax, vhalf);
+    nz |= BitsFromMask(df, m) << z;
+    Store(ConvertTo(di32, Add(ax, vhalf)), di32, levels + z);
   }
-  if (last == 0) {
+  nz &= ~uint64_t{1};
+  if (nz == 0) {
     ++freq[0x00];
     return;
   }
-  int run = 0;
-  for (int z = 1; z <= last; ++z) {
-    int q = levels[z];
-    if (q == 0) {
-      ++run;
-      continue;
-    }
+  int prev = 0;
+  int last = 0;
+  while (nz != 0) {
+    int z = Ctz64(nz);
+    nz &= nz - 1;
+    int run = z - prev - 1;
     while (run >= 16) {
       ++freq[0xF0];
       run -= 16;
     }
-    int size = SizeOfLevel(q);
-    ++freq[(run << 4) | size];
-    run = 0;
+    ++freq[(run << 4) | SizeOfLevel(levels[z])];
+    prev = z;
+    last = z;
   }
   if (last < 63) {
     ++freq[0x00];
@@ -341,30 +363,52 @@ void AccumulatePlainAcHistogram(const int16_t* cblock, const float* qmc,
 
 // Sparse-bitmask Viterbi trellis RDOQ for one 8x8 block stored in zigzag order
 // as Q4 unquantized DCT coefficients (cblock[z] * qmc[z] == ideal level).
-void TrellisQuantizeBlock(int16_t* cblock, const float* qmc,
-                          const AcPrices& prices, const float weights[DCTSIZE2],
-                          float lambda, float dc_only_penalty) {
+void TrellisQuantizeBlock(int16_t* JPEGLI_RESTRICT cblock,
+                          const float* JPEGLI_RESTRICT qmc,
+                          const AcPrices& prices,
+                          const float weights[DCTSIZE2], float lambda,
+                          float dc_only_penalty) {
   // Plain-round DC (matches jhm17 and avoids DC banding/blocking).
   const int16_t dc = static_cast<int16_t>(
       std::lround(static_cast<float>(cblock[0]) * qmc[0]));
 
-  float ideal[DCTSIZE2];
-  float prefix[DCTSIZE2];
-  prefix[0] = 0.0f;
+  const HWY_CAPPED(float, 8) df;
+  const Rebind<int32_t, decltype(df)> di32;
+  const Rebind<int16_t, decltype(df)> di16;
+  const size_t N = Lanes(df);
+  const auto vhalf = Set(df, 0.5f);
+
+  HWY_ALIGN float ideal[DCTSIZE2];
   uint64_t nonzero = 0;
-  for (int k = 1; k < DCTSIZE2; ++k) {
-    float v = static_cast<float>(cblock[k]) * qmc[k];
-    ideal[k] = v;
-    prefix[k] = prefix[k - 1] + weights[k] * v * v;
-    if (static_cast<int>(std::fabs(v) + 0.5f) != 0) {
-      nonzero |= (1ULL << k);
-    }
+  for (size_t k = 0; k < DCTSIZE2; k += N) {
+    const auto v = Mul(ConvertTo(df, PromoteTo(di32, LoadU(di16, cblock + k))),
+                       LoadU(df, qmc + k));
+    Store(v, df, ideal + k);
+    nonzero |= BitsFromMask(df, Ge(Abs(v), vhalf)) << k;
   }
+  nonzero &= ~uint64_t{1};
 
   if (nonzero == 0) {
     memset(cblock, 0, DCTSIZE2 * sizeof(int16_t));
     cblock[0] = dc;
     return;
+  }
+
+  // Compute weighted squared energies with SIMD and prefix-sum up to last_nz.
+  HWY_ALIGN float wv2[DCTSIZE2];
+  auto vtotal = Zero(df);
+  for (size_t k = 0; k < DCTSIZE2; k += N) {
+    const auto v = Load(df, ideal + k);
+    const auto e = Mul(LoadU(df, weights + k), Mul(v, v));
+    Store(e, df, wv2 + k);
+    vtotal = Add(vtotal, e);
+  }
+  const float total_ac_energy = GetLane(SumOfLanes(df, vtotal)) - wv2[0];
+  const int last_nz = 63 - Clz64(nonzero);
+  float prefix[DCTSIZE2];
+  prefix[0] = 0.0f;
+  for (int k = 1; k <= last_nz; ++k) {
+    prefix[k] = prefix[k - 1] + wv2[k];
   }
 
   struct State {
@@ -470,11 +514,11 @@ void TrellisQuantizeBlock(int16_t* cblock, const float* qmc,
   for (int i = 0; i < reachable_len; ++i) {
     const State& st = reachable[i];
     if (!std::isfinite(st.cost)) continue;
-    float tail = prefix[63] - st.prefix;
+    float tail = total_ac_energy - st.prefix;
     float eob = (st.position < 63) ? (lambda * prices.Eob()) : 0.0f;
     float cost = st.cost + tail + eob;
     if (i == 0 && dc_only_penalty > 0.0f) {
-      cost += dc_only_penalty * prefix[63];
+      cost += dc_only_penalty * total_ac_energy;
     }
     if (cost < end_cost) {
       end_cost = cost;
@@ -492,59 +536,43 @@ void TrellisQuantizeBlock(int16_t* cblock, const float* qmc,
   }
 }
 
-// Separable 8x8 IDCT basis matching TransformFromPixels in dct-inl.h.
-static constexpr float kSpatialIdctBasis[8][8] = {
-    {1.000000f,  1.000000f,  1.000000f,  1.000000f,  1.000000f,  1.000000f,  1.000000f,  1.000000f},
-    {1.387039f,  1.175876f,  0.785695f,  0.275899f, -0.275899f, -0.785695f, -1.175876f, -1.387039f},
-    {1.306563f,  0.541196f, -0.541196f, -1.306563f, -1.306563f, -0.541196f,  0.541196f,  1.306563f},
-    {1.175876f, -0.275899f, -1.387039f, -0.785695f,  0.785695f,  1.387039f,  0.275899f, -1.175876f},
-    {1.000000f, -1.000000f, -1.000000f,  1.000000f,  1.000000f, -1.000000f, -1.000000f,  1.000000f},
-    {0.785695f, -1.387039f,  0.275899f,  1.175876f, -1.175876f, -0.275899f,  1.387039f, -0.785695f},
-    {0.541196f, -1.306563f,  1.306563f, -0.541196f, -0.541196f,  1.306563f, -1.306563f,  0.541196f},
-    {0.275899f, -0.785695f,  1.175876f, -1.387039f,  1.387039f, -1.175876f,  0.785695f, -0.275899f},
-};
-
-struct SpatialBasisTable {
-  // basis2d[z][y*8 + x] for zigzag index z = 0..63.
-  float basis[DCTSIZE2][DCTSIZE2];
-  SpatialBasisTable() {
-    for (int z = 0; z < DCTSIZE2; ++z) {
-      int k = kJPEGNaturalOrder[z];
-      int v = k >> 3;
-      int u = k & 7;
-      for (int y = 0; y < 8; ++y) {
-        float bv = kSpatialIdctBasis[v][y];
-        for (int x = 0; x < 8; ++x) {
-          basis[z][y * 8 + x] = bv * kSpatialIdctBasis[u][x];
-        }
-      }
+// Register-resident SIMD separable 8x8 IDCT (zero intermediate stack buffer).
+void SeparableIdctFromNatural(const float* JPEGLI_RESTRICT dct,
+                              float* JPEGLI_RESTRICT pixels) {
+  const HWY_CAPPED(float, 8) df;
+  const size_t N = Lanes(df);
+  for (size_t x0 = 0; x0 < 8; x0 += N) {
+    const auto b0 = LoadU(df, kSpatialIdctBasis[0] + x0);
+    const auto b1 = LoadU(df, kSpatialIdctBasis[1] + x0);
+    const auto b2 = LoadU(df, kSpatialIdctBasis[2] + x0);
+    const auto b3 = LoadU(df, kSpatialIdctBasis[3] + x0);
+    const auto b4 = LoadU(df, kSpatialIdctBasis[4] + x0);
+    const auto b5 = LoadU(df, kSpatialIdctBasis[5] + x0);
+    const auto b6 = LoadU(df, kSpatialIdctBasis[6] + x0);
+    const auto b7 = LoadU(df, kSpatialIdctBasis[7] + x0);
+    Vec<decltype(df)> tmp[8];
+    for (int v = 0; v < 8; ++v) {
+      const float* row = dct + v * 8;
+      auto acc = Mul(Set(df, row[0]), b0);
+      acc = MulAdd(Set(df, row[1]), b1, acc);
+      acc = MulAdd(Set(df, row[2]), b2, acc);
+      acc = MulAdd(Set(df, row[3]), b3, acc);
+      acc = MulAdd(Set(df, row[4]), b4, acc);
+      acc = MulAdd(Set(df, row[5]), b5, acc);
+      acc = MulAdd(Set(df, row[6]), b6, acc);
+      acc = MulAdd(Set(df, row[7]), b7, acc);
+      tmp[v] = acc;
     }
-  }
-};
-
-const SpatialBasisTable& GetSpatialBasis() {
-  static const SpatialBasisTable kTable;
-  return kTable;
-}
-
-void SeparableIdctFromNatural(const float* dct, float* pixels) {
-  float tmp[DCTSIZE2];
-  for (int v = 0; v < 8; ++v) {
-    for (int x = 0; x < 8; ++x) {
-      float sum = 0.0f;
-      for (int u = 0; u < 8; ++u) {
-        sum += dct[v * 8 + u] * kSpatialIdctBasis[u][x];
-      }
-      tmp[v * 8 + x] = sum;
-    }
-  }
-  for (int y = 0; y < 8; ++y) {
-    for (int x = 0; x < 8; ++x) {
-      float sum = 0.0f;
-      for (int v = 0; v < 8; ++v) {
-        sum += tmp[v * 8 + x] * kSpatialIdctBasis[v][y];
-      }
-      pixels[y * 8 + x] = sum;
+    for (int y = 0; y < 8; ++y) {
+      auto acc = Mul(Set(df, kSpatialIdctBasis[0][y]), tmp[0]);
+      acc = MulAdd(Set(df, kSpatialIdctBasis[1][y]), tmp[1], acc);
+      acc = MulAdd(Set(df, kSpatialIdctBasis[2][y]), tmp[2], acc);
+      acc = MulAdd(Set(df, kSpatialIdctBasis[3][y]), tmp[3], acc);
+      acc = MulAdd(Set(df, kSpatialIdctBasis[4][y]), tmp[4], acc);
+      acc = MulAdd(Set(df, kSpatialIdctBasis[5][y]), tmp[5], acc);
+      acc = MulAdd(Set(df, kSpatialIdctBasis[6][y]), tmp[6], acc);
+      acc = MulAdd(Set(df, kSpatialIdctBasis[7][y]), tmp[7], acc);
+      StoreU(acc, df, pixels + y * 8 + x0);
     }
   }
 }
@@ -603,7 +631,7 @@ float ComputeAcBits(const int16_t* cblock, const AcPrices& prices) {
 // for jhm17's SSIMULACRA2/CVVDP polish preference: gently softening/clipping a
 // small high-contrast edge/corner rather than dumping Gibbs ringing across the
 // adjacent smooth gradient).
-void RefineGradientEdgeRinging(const int16_t* raw_cblock, int16_t* cblock,
+HWY_NOINLINE void RefineGradientEdgeRinging(const int16_t* raw_cblock, int16_t* cblock,
                                const float* qmc, const UINT16* quantval,
                                const AcPrices& prices, const float* weights,
                                float trellis_lambda, float dc_only_penalty,
@@ -947,11 +975,17 @@ void RefineGradientEdgeRinging(const int16_t* raw_cblock, int16_t* cblock,
 // Parseval's exact scaling at every frequency, and flat background pixels next
 // to sharp text strokes receive elevated weight W_bg so mosquito noise, chroma
 // speckles, and salt-and-pepper are suppressed cleanly without blurring text.
-void RefineTextBlockSpatial(const int16_t* raw_cblock, int16_t* cblock,
-                            const UINT16* quantval, const AcPrices& prices,
-                            const float* weights, float trellis_lambda,
-                            float text_score, bool is_luma, bool has_clip) {
+HWY_NOINLINE void RefineTextBlockSpatial(const int16_t* raw_cblock,
+                                         int16_t* cblock,
+                                         const UINT16* quantval,
+                                         const AcPrices& prices,
+                                         const float* weights,
+                                         float trellis_lambda,
+                                         float text_score, bool is_luma,
+                                         bool has_clip) {
   const SpatialBasisTable& tbl = GetSpatialBasis();
+  const HWY_CAPPED(float, 8) df;
+  const size_t N = Lanes(df);
 
   // Reconstruct original pixels (1/128 accuracy) and current quantized recon.
   float raw_dct[DCTSIZE2];
@@ -971,8 +1005,10 @@ void RefineTextBlockSpatial(const int16_t* raw_cblock, int16_t* cblock,
   SeparableIdctFromNatural(cur_dct, rec);
 
   if (is_luma) {
-    for (int i = 0; i < DCTSIZE2; ++i) {
-      orig[i] = Clamp(orig[i], 0.0f, 255.0f);
+    const auto v0 = Zero(df);
+    const auto v255 = Set(df, 255.0f);
+    for (size_t i = 0; i < DCTSIZE2; i += N) {
+      Store(Clamp(Load(df, orig + i), v0, v255), df, orig + i);
     }
   }
 
@@ -1001,25 +1037,37 @@ void RefineTextBlockSpatial(const int16_t* raw_cblock, int16_t* cblock,
   const float avg_w = sum_w * (1.0f / 64.0f);
   const bool use_clip = is_luma && (has_clip || text_score > 0.0f);
 
-  auto eval_dist_delta = [&](const float* b, float delta) -> float {
-    float d = 0.0f;
-    if (use_clip) {
-      for (int i = 0; i < DCTSIZE2; ++i) {
-        float rv = rec[i] + delta * b[i];
-        rv = rv < 0.0f ? 0.0f : (rv > 255.0f ? 255.0f : rv);
-        float e = rv - orig[i];
-        d += W[i] * e * e;
-      }
-    } else {
-      for (int i = 0; i < DCTSIZE2; ++i) {
-        float e = (rec[i] + delta * b[i]) - orig[i];
-        d += W[i] * e * e;
-      }
+  // SIMD clipped distortion evaluator (8 AVX2 FMA iterations instead of 64 scalar).
+  const auto v0 = Zero(df);
+  const auto v255 = Set(df, 255.0f);
+  auto eval_dist_clip = [&](const float* b, float delta) -> float {
+    const auto vd = Set(df, delta);
+    auto acc = Zero(df);
+    for (size_t i = 0; i < DCTSIZE2; i += N) {
+      auto rv = MulAdd(vd, Load(df, b + i), Load(df, rec + i));
+      rv = Clamp(rv, v0, v255);
+      auto e = Sub(rv, Load(df, orig + i));
+      acc = MulAdd(Load(df, W + i), Mul(e, e), acc);
     }
-    return d;
+    return GetLane(SumOfLanes(df, acc));
   };
 
-  float cur_dist = eval_dist_delta(tbl.basis[0], 0.0f);
+  // For unclipped blocks, maintain w_err[i] = W[i] * (rec[i] - orig[i]) and
+  // evaluate exact quadratic D(delta) = cur_dist + delta * (2*A + delta*B) in O(1).
+  HWY_ALIGN float w_err[DCTSIZE2];
+  float cur_dist = 0.0f;
+  if (use_clip) {
+    cur_dist = eval_dist_clip(tbl.basis[0], 0.0f);
+  } else {
+    auto acc = Zero(df);
+    for (size_t i = 0; i < DCTSIZE2; i += N) {
+      auto e = Sub(Load(df, rec + i), Load(df, orig + i));
+      auto we = Mul(Load(df, W + i), e);
+      Store(we, df, w_err + i);
+      acc = MulAdd(we, e, acc);
+    }
+    cur_dist = GetLane(SumOfLanes(df, acc));
+  }
 
   // Precompute ideal unquantized levels in zigzag order to skip irrelevant HF.
   float ideal_abs[DCTSIZE2];
@@ -1063,8 +1111,23 @@ void RefineTextBlockSpatial(const int16_t* raw_cblock, int16_t* cblock,
         }
       }
 
+      // Precompute quadratic coefficients once per z for unclipped blocks.
+      float quad_A = 0.0f;
+      float quad_B = 0.0f;
+      if (!use_clip) {
+        auto accA = Zero(df);
+        auto accB = Zero(df);
+        for (size_t i = 0; i < DCTSIZE2; i += N) {
+          auto vb = Load(df, b + i);
+          accA = MulAdd(Load(df, w_err + i), vb, accA);
+          accB = MulAdd(Load(df, W + i), Mul(vb, vb), accB);
+        }
+        quad_A = GetLane(SumOfLanes(df, accA));
+        quad_B = GetLane(SumOfLanes(df, accB));
+      }
+
       int16_t best_q = old_q;
-      float best_gain = 0.0f;  // positive = improvement (reduction in D + lam*R)
+      float best_gain = 0.0f;
       float best_dist = cur_dist;
 
       auto try_val = [&](int32_t new_q_i32) {
@@ -1072,7 +1135,8 @@ void RefineTextBlockSpatial(const int16_t* raw_cblock, int16_t* cblock,
         if (new_q_i32 < -1023 || new_q_i32 > 1023) return;
         int16_t new_q = static_cast<int16_t>(new_q_i32);
         float delta = static_cast<float>(new_q - old_q) * step;
-        float nd = eval_dist_delta(b, delta);
+        float nd = use_clip ? eval_dist_clip(b, delta)
+                            : (cur_dist + delta * (2.0f * quad_A + delta * quad_B));
         float dbits =
             (z == 0) ? 0.0f
                      : DeltaAcBits(z, old_q, new_q, prev_nz, next_nz, next_size,
@@ -1098,8 +1162,18 @@ void RefineTextBlockSpatial(const int16_t* raw_cblock, int16_t* cblock,
 
       if (best_q != old_q) {
         float delta = static_cast<float>(best_q - old_q) * step;
-        for (int i = 0; i < DCTSIZE2; ++i) {
-          rec[i] += delta * b[i];
+        const auto vd = Set(df, delta);
+        if (use_clip) {
+          for (size_t i = 0; i < DCTSIZE2; i += N) {
+            Store(MulAdd(vd, Load(df, b + i), Load(df, rec + i)), df, rec + i);
+          }
+        } else {
+          for (size_t i = 0; i < DCTSIZE2; i += N) {
+            auto vb = Load(df, b + i);
+            auto dr = Mul(vd, vb);
+            Store(Add(Load(df, rec + i), dr), df, rec + i);
+            Store(MulAdd(Load(df, W + i), dr, Load(df, w_err + i)), df, w_err + i);
+          }
         }
         cblock[z] = best_q;
         cur_dist = best_dist;
@@ -1111,19 +1185,13 @@ void RefineTextBlockSpatial(const int16_t* raw_cblock, int16_t* cblock,
 }
 
 // Causal inter-block seam-continuity R-D refinement for smooth gradient blocks.
-// Optimizes only the 6 low-frequency gradient coefficients (DC, (0,1), (1,0),
-// (2,0), (1,1), (0,2)) to minimize in-block L2 distortion plus cross-seam
-// discontinuity against already-finalized smooth left/top neighbors, plus
-// Parseval-matched exact AC Huffman bit deltas.
-void RefineGradientSeamBlock(const float* orig, float* rec, int16_t* cblock,
-                             const UINT16* quantval, const AcPrices& prices,
-                             const float* weights, float trellis_lambda,
-                             bool has_left, const float* left_rec,
-                             const float* left_orig, bool has_top,
-                             const float* top_rec, const float* top_orig,
-                             float seam_weight) {
-  // Per-pixel smoothness gate across the left and top 8x8 boundaries so we
-  // never smooth across a true sharp edge aligned with an 8x8 block seam.
+// Uses exact algebraic quadratic D(delta) = D_cur + delta*(2*A + delta*B)
+// with SIMD dot products instead of scanning all 64 pixels per candidate.
+HWY_NOINLINE void RefineGradientSeamBlock(
+    const float* orig, float* rec, int16_t* cblock, const UINT16* quantval,
+    const AcPrices& prices, const float* weights, float trellis_lambda,
+    bool has_left, const float* left_rec, const float* left_orig, bool has_top,
+    const float* top_rec, const float* top_orig, float seam_weight) {
   float wL[8] = {};
   float wT[8] = {};
   float targetL[8] = {};
@@ -1172,9 +1240,20 @@ void RefineGradientSeamBlock(const float* orig, float* rec, int16_t* cblock,
   }
   if (seam_err2 < 0.50f * static_cast<float>(active_seam)) return;
 
-  float orig_mean = 0.0f;
-  for (int i = 0; i < DCTSIZE2; ++i) orig_mean += orig[i];
-  orig_mean *= (1.0f / 64.0f);
+  const HWY_CAPPED(float, 8) df;
+  const size_t N = Lanes(df);
+
+  auto vorig_sum = Zero(df);
+  HWY_ALIGN float err[DCTSIZE2];
+  auto vdist = Zero(df);
+  for (size_t i = 0; i < DCTSIZE2; i += N) {
+    auto vo = Load(df, orig + i);
+    auto ve = Sub(Load(df, rec + i), vo);
+    vorig_sum = Add(vorig_sum, vo);
+    Store(ve, df, err + i);
+    vdist = MulAdd(ve, ve, vdist);
+  }
+  const float orig_mean = GetLane(SumOfLanes(df, vorig_sum)) * (1.0f / 64.0f);
   const float ideal_dc =
       (orig_mean - 128.0f) * (8.0f / static_cast<float>(quantval[0]));
 
@@ -1182,32 +1261,23 @@ void RefineGradientSeamBlock(const float* orig, float* rec, int16_t* cblock,
   const float avg_w =
       1.0f + (static_cast<float>(active_seam) * seam_weight) * (1.0f / 64.0f);
 
-  auto eval_dist_delta = [&](const float* b, float delta) -> float {
-    float d = 0.0f;
-    for (int i = 0; i < DCTSIZE2; ++i) {
-      float e = (rec[i] + delta * b[i]) - orig[i];
-      d += e * e;
-    }
-    if (has_left) {
-      for (int y = 0; y < 8; ++y) {
-        if (wL[y] > 0.0f) {
-          float e = (rec[y * 8] + delta * b[y * 8]) - targetL[y];
-          d += wL[y] * e * e;
-        }
+  float cur_dist = GetLane(SumOfLanes(df, vdist));
+  if (has_left) {
+    for (int y = 0; y < 8; ++y) {
+      if (wL[y] > 0.0f) {
+        float e = rec[y * 8] - targetL[y];
+        cur_dist += wL[y] * e * e;
       }
     }
-    if (has_top) {
-      for (int x = 0; x < 8; ++x) {
-        if (wT[x] > 0.0f) {
-          float e = (rec[x] + delta * b[x]) - targetT[x];
-          d += wT[x] * e * e;
-        }
+  }
+  if (has_top) {
+    for (int x = 0; x < 8; ++x) {
+      if (wT[x] > 0.0f) {
+        float e = rec[x] - targetT[x];
+        cur_dist += wT[x] * e * e;
       }
     }
-    return d;
-  };
-
-  float cur_dist = eval_dist_delta(tbl.basis[0], 0.0f);
+  }
 
   for (int iter = 0; iter < 2; ++iter) {
     bool changed = false;
@@ -1238,6 +1308,32 @@ void RefineGradientSeamBlock(const float* orig, float* rec, int16_t* cblock,
         }
       }
 
+      // Compute quadratic A, B once for coefficient z.
+      auto accA = Zero(df);
+      for (size_t i = 0; i < DCTSIZE2; i += N) {
+        accA = MulAdd(Load(df, err + i), Load(df, b + i), accA);
+      }
+      float quad_A = GetLane(SumOfLanes(df, accA));
+      float quad_B = tbl.basis_norm2[z];
+      if (has_left) {
+        for (int y = 0; y < 8; ++y) {
+          if (wL[y] > 0.0f) {
+            float by = b[y * 8];
+            quad_A += wL[y] * (rec[y * 8] - targetL[y]) * by;
+            quad_B += wL[y] * by * by;
+          }
+        }
+      }
+      if (has_top) {
+        for (int x = 0; x < 8; ++x) {
+          if (wT[x] > 0.0f) {
+            float bx = b[x];
+            quad_A += wT[x] * (rec[x] - targetT[x]) * bx;
+            quad_B += wT[x] * bx * bx;
+          }
+        }
+      }
+
       int16_t best_q = old_q;
       float best_gain = 0.0f;
       float best_dist = cur_dist;
@@ -1252,7 +1348,7 @@ void RefineGradientSeamBlock(const float* orig, float* rec, int16_t* cblock,
         }
         int16_t new_q = static_cast<int16_t>(new_q_i32);
         float delta = static_cast<float>(delta_q) * step;
-        float nd = eval_dist_delta(b, delta);
+        float nd = cur_dist + delta * (2.0f * quad_A + delta * quad_B);
         float dbits =
             (z == 0) ? 0.0f
                      : DeltaAcBits(z, old_q, new_q, prev_nz, next_nz, next_size,
@@ -1267,8 +1363,11 @@ void RefineGradientSeamBlock(const float* orig, float* rec, int16_t* cblock,
 
       if (best_q != old_q) {
         float delta = static_cast<float>(best_q - old_q) * step;
-        for (int i = 0; i < DCTSIZE2; ++i) {
-          rec[i] += delta * b[i];
+        const auto vd = Set(df, delta);
+        for (size_t i = 0; i < DCTSIZE2; i += N) {
+          auto db = Mul(vd, Load(df, b + i));
+          Store(Add(Load(df, rec + i), db), df, rec + i);
+          Store(Add(Load(df, err + i), db), df, err + i);
         }
         cblock[z] = best_q;
         cur_dist = best_dist;
@@ -1279,11 +1378,14 @@ void RefineGradientSeamBlock(const float* orig, float* rec, int16_t* cblock,
   }
 }
 
-}  // namespace
-
-void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
+void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
   jpeg_comp_master* m = cinfo->master;
   InitQuantizer(cinfo, QuantPass::SEARCH_SECOND_PASS);
+  const SpatialBasisTable& basis_tbl = GetSpatialBasis();
+  const HWY_CAPPED(float, 8) df;
+  const Rebind<int32_t, decltype(df)> di32;
+  const Rebind<int16_t, decltype(df)> di16;
+  const size_t N = Lanes(df);
 
   // Pass 1: Build real AC Huffman bit prices per AC Huffman table slot from
   // plain-rounded coefficients (heap-allocated to keep stack frame small).
@@ -1320,43 +1422,17 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
       cinfo->comp_info[2].h_samp_factor == 1 &&
       cinfo->comp_info[2].v_samp_factor == 1;
 
-  // Distance- and subsampling-adaptive base rate-distortion lambda
-  // (quantizer-unit^2 per bit):
-  // - 4:4:4 starts at 0.030 (preserving crisp photographic detail and BA max)
-  //   and decays smoothly toward ~0.012 at Q30.
-  // - 4:2:0 starts at 0.015 (gentler on Luma since Chroma is already protected)
-  //   and decays smoothly toward ~0.006 at Q30.
   const float distance = (m->distance >= 0.0f) ? m->distance : 1.0f;
   const float lambda_hq = is_yuv420 ? 0.015f : 0.030f;
   const float auto_lambda =
       lambda_hq / (1.0f + 0.30f * std::max(0.0f, distance - 1.2f));
   const float base_lambda =
       (m->trellis_lambda >= 0.0f) ? m->trellis_lambda : auto_lambda;
-  // Tighten the upper AQ lambda_scale ceiling (1.50 -> 1.25 at high distance)
-  // to prevent lone over-quantized flat blocks inside detailed regions.
   const float aq_hi_cap =
       Clamp(1.50f - 0.10f * std::max(0.0f, distance - 1.5f), 1.25f, 1.50f);
-  // Gentle pixel-domain distortion tilt tuned for jpegli's steeper kExponent
-  // DQT curve (clamped step_ratio prevents starving LF at low quality).
   static constexpr float kDistortionPower = 0.15f;
 
-  // Precomputed Sobolev H^-1 / 2-Wasserstein radial transport weights
-  // in natural order: 1 / sqrt(1 + 0.10 * (u^2 + v^2)).
-  static constexpr float kTransportW[DCTSIZE2] = {
-      1.0000000f, 0.9534626f, 0.8451543f, 0.7254763f, 0.6201737f, 0.5345225f, 0.4662524f, 0.4116935f,
-      0.9534626f, 0.9128709f, 0.8164966f, 0.7071068f, 0.6085806f, 0.5270463f, 0.4612656f, 0.4082483f,
-      0.8451543f, 0.8164966f, 0.7453560f, 0.6593805f, 0.5773503f, 0.5063697f, 0.4472136f, 0.3984095f,
-      0.7254763f, 0.7071068f, 0.6593805f, 0.5976143f, 0.5345225f, 0.4767313f, 0.4264014f, 0.3834825f,
-      0.6201737f, 0.6085806f, 0.5773503f, 0.5345225f, 0.4879500f, 0.4428074f, 0.4016097f, 0.3651484f,
-      0.5345225f, 0.5270463f, 0.5063697f, 0.4767313f, 0.4428074f, 0.4082483f, 0.3752933f, 0.3450328f,
-      0.4662524f, 0.4612656f, 0.4472136f, 0.4264014f, 0.4016097f, 0.3752933f, 0.3492151f, 0.3244428f,
-      0.4116935f, 0.4082483f, 0.3984095f, 0.3834825f, 0.3651484f, 0.3450328f, 0.3244428f, 0.3042903f,
-  };
-
   // Pass 2: Run sparse-bitmask Viterbi trellis per block.
-  // Note: brightness modulation is already handled once by GammaModulation
-  // inside ComputeAdaptiveQuantField (quant_field), so no duplicate luma
-  // brightness tilt is applied here.
   for (int c = 0; c < cinfo->num_components; ++c) {
     const jpeg_component_info* comp = &cinfo->comp_info[c];
     const int tbl = std::max(0, std::min(comp->ac_tbl_no, NUM_HUFF_TBLS - 1));
@@ -1368,7 +1444,6 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
     const bool is_subsampled_chroma =
         (is_ycbcr && c > 0 && (h_factor > 1 || v_factor > 1));
 
-    // Per-channel distortion weight (protect 4:2:0 chroma, especially Cr).
     float channel_weight = 1.0f;
     if (is_subsampled_chroma) {
       channel_weight = 3.0f;
@@ -1383,7 +1458,7 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
     }
     mean_step /= 63.0f;
 
-    float weights[DCTSIZE2];
+    HWY_ALIGN float weights[DCTSIZE2];
     weights[0] = channel_weight;
     for (int z = 1; z < DCTSIZE2; ++z) {
       int k = kJPEGNaturalOrder[z];
@@ -1392,11 +1467,8 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
           0.60f, 1.65f);
       float w = channel_weight * std::pow(step_ratio, 2.0f * kDistortionPower);
       if (m->wasserstein_quant && is_luma) {
-        // Internal Wasserstein / Sobolev H^-1 radial transport distortion metric.
         w *= (0.90f + 0.25f * kTransportW[k]);
       } else if (m->wasserstein_quant && !is_luma) {
-        // Gentle Sobolev transport rolloff on Chroma to prefer dropping HF
-        // chroma speckles over low-frequency color accuracy.
         w *= (0.85f + 0.30f * kTransportW[k]);
       }
       weights[z] = w;
@@ -1405,7 +1477,7 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
     const bool use_aq = m->use_adaptive_quantization;
     const bool sharpyuv_luma = (m->use_sharpyuv && is_yuv420 && is_luma);
 
-    // Pre-pass: 3-class DCT structure / maskability classifier with
+    // Pre-pass: SIMD 3-class DCT structure / maskability classifier with
     // content-only median normalization (ignoring flat blocks < 1.0 variance).
     const size_t num_blocks =
         static_cast<size_t>(comp->height_in_blocks) * comp->width_in_blocks;
@@ -1420,62 +1492,63 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
       content_masks.reserve(num_blocks);
       static constexpr float kInvQ4Scale = 1.0f / 128.0f;
       static constexpr float kMinContentVariance = 1.0f;
+      const auto v_inv_q4 = Set(df, kInvQ4Scale);
 
       for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
         JBLOCKARRAY blocks = GetBlockRow(cinfo, c, by);
         const float* qf = m->quant_field.Row(by * v_factor);
         for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx) {
           const int16_t* cblock = &blocks[0][bx][0];
-          float ac_energy = 0.0f;
-          float hf_energy = 0.0f;
-          float peak_energy = 0.0f;
-          float diag_energy = 0.0f;
-          for (int z = 1; z < DCTSIZE2; ++z) {
-            float v = static_cast<float>(cblock[z]) * kInvQ4Scale;
-            float e = v * v;
-            ac_energy += e;
-            if (z >= 6) hf_energy += e;
-            if (e > peak_energy) peak_energy = e;
-            int k = kJPEGNaturalOrder[z];
-            if ((k >> 3) >= 2 && (k & 7) >= 2) {
-              diag_energy += e;
-            }
+          auto v_ac = Zero(df);
+          auto v_hf = Zero(df);
+          auto v_diag = Zero(df);
+          auto v_peak = Zero(df);
+          for (size_t z = 0; z < DCTSIZE2; z += N) {
+            const auto v =
+                Mul(ConvertTo(df, PromoteTo(di32, LoadU(di16, cblock + z))),
+                    v_inv_q4);
+            const auto e = Mul(v, v);
+            const auto e_ac = Mul(e, Load(df, basis_tbl.ac_mask + z));
+            v_ac = Add(v_ac, e_ac);
+            v_hf = MulAdd(e, Load(df, basis_tbl.hf_mask + z), v_hf);
+            v_diag = MulAdd(e, Load(df, basis_tbl.diag_mask + z), v_diag);
+            v_peak = Max(v_peak, e_ac);
           }
-          float spread =
-              1.0f - Clamp((peak_energy / (ac_energy + 1e-6f)) * 3.0f, 0.0f, 1.0f);
-          float isotropy =
-              Clamp((diag_energy / (ac_energy + 1e-6f)) * 2.5f, 0.0f, 1.0f);
+          const float ac_energy = GetLane(SumOfLanes(df, v_ac));
+          const float hf_energy = GetLane(SumOfLanes(df, v_hf));
+          const float diag_energy = GetLane(SumOfLanes(df, v_diag));
+          const float peak_energy = GetLane(MaxOfLanes(df, v_peak));
+
+          float inv_ac = 1.0f / (ac_energy + 1e-6f);
+          float spread = 1.0f - Clamp((peak_energy * inv_ac) * 3.0f, 0.0f, 1.0f);
+          float isotropy = Clamp((diag_energy * inv_ac) * 2.5f, 0.0f, 1.0f);
           float maskability = spread * (0.4f + 0.6f * isotropy);
           float raw_mask = qf[bx * h_factor] * maskability;
 
           size_t bidx = static_cast<size_t>(by) * comp->width_in_blocks + bx;
           block_ac_energy[bidx] = ac_energy;
           block_raw_mask[bidx] = raw_mask;
-          // Smooth flat or pure low-frequency gradient block (negligible HF
-          // energy beyond the 5 lowest linear/quadratic basis functions).
           if (ac_energy < 1.0f || (hf_energy < 1.5f && ac_energy < 150.0f)) {
             block_is_smooth[bidx] = 1;
           }
         }
       }
       if (comp->width_in_blocks >= 2 && comp->height_in_blocks >= 2) {
-        // 2D 5-point cross smoothing of block_raw_mask to eliminate lone
-        // over-quantized flat blocks inside detailed regions.
         std::vector<float> smoothed(num_blocks);
         const size_t w_blk = comp->width_in_blocks;
         const size_t h_blk = comp->height_in_blocks;
         for (size_t by = 0; by < h_blk; ++by) {
           size_t y_up = (by > 0) ? (by - 1) : 0;
           size_t y_dn = (by + 1 < h_blk) ? (by + 1) : (h_blk - 1);
+          const float* r_c = &block_raw_mask[by * w_blk];
+          const float* r_u = &block_raw_mask[y_up * w_blk];
+          const float* r_d = &block_raw_mask[y_dn * w_blk];
+          float* r_o = &smoothed[by * w_blk];
           for (size_t bx = 0; bx < w_blk; ++bx) {
             size_t x_l = (bx > 0) ? (bx - 1) : 0;
             size_t x_r = (bx + 1 < w_blk) ? (bx + 1) : (w_blk - 1);
-            float center = block_raw_mask[by * w_blk + bx];
-            float l = block_raw_mask[by * w_blk + x_l];
-            float r = block_raw_mask[by * w_blk + x_r];
-            float t = block_raw_mask[y_up * w_blk + bx];
-            float b = block_raw_mask[y_dn * w_blk + bx];
-            smoothed[by * w_blk + bx] = 0.50f * center + 0.125f * (l + r + t + b);
+            r_o[bx] = 0.50f * r_c[bx] +
+                      0.125f * (r_c[x_l] + r_c[x_r] + r_u[bx] + r_d[bx]);
           }
         }
         block_raw_mask.swap(smoothed);
@@ -1512,7 +1585,6 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
         int16_t* cblock = &blocks[0][bx][0];
         const size_t bidx = static_cast<size_t>(by) * w_blk_c + bx;
 
-        // Look up pixel-domain text/sharp-graphic confidence, smooth-edge, and clip flags.
         float text_score = 0.0f;
         bool has_clip = false;
         bool has_smooth_edge = false;
@@ -1547,9 +1619,6 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
              text_score <= 0.05f);
         const bool do_spatial_refine =
             m->spatial_refine && (text_score > 0.05f || (is_luma && has_clip));
-        // Only apply gradient+edge deringing to blocks bordering a genuinely
-        // smooth slow gradient (at least one 4-connected neighbor in
-        // block_is_smooth), leaving busy high-energy detail untouched.
         bool has_smooth_nbr = is_smooth_grad;
         if (!has_smooth_nbr && !block_is_smooth.empty()) {
           const size_t h_blk_c = comp->height_in_blocks;
@@ -1562,9 +1631,6 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
         }
         const bool do_dering_refine = m->spatial_refine && !do_spatial_refine &&
                                       has_smooth_edge && has_smooth_nbr;
-        // Apply causal seam-continuity refinement on smooth Chroma gradients
-        // (where quantization steps are coarser and 8x8 hue blocking appears)
-        // while keeping Luma drift-free on natural photography.
         const bool do_seam_refine =
             m->spatial_refine && !is_luma && !do_spatial_refine &&
             !do_dering_refine && is_smooth_grad;
@@ -1576,11 +1642,8 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
         float lambda_scale = 1.0f;
         if (use_aq && !block_ac_energy.empty()) {
           if (block_ac_energy[bidx] < 1.0f || is_smooth_grad) {
-            // Smooth / flat gradient block: protect strongly against banding.
             lambda_scale *= 0.45f;
           } else {
-            // Content block normalized against content-only median:
-            // coherent fine detail stays ~0.72..0.95, noisy texture goes up to aq_hi_cap.
             float norm_mask = block_raw_mask[bidx] / median_mask;
             lambda_scale *= Clamp(0.65f + 0.35f * norm_mask, 0.45f, aq_hi_cap);
           }
@@ -1589,9 +1652,6 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
           lambda_scale *= 0.88f;
         }
         if (is_luma) {
-          // Protect deep shadows (Y < 64) against trellis AC collapse (high
-          // 203-nit contrast sensitivity on fine detail in dark shadows)
-          // without taxing midtones or highlights (handled by GammaModulation).
           float block_y =
               128.0f + static_cast<float>(cblock[0]) * (1.0f / 128.0f);
           if (block_y < 64.0f) {
@@ -1600,8 +1660,6 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
           }
         }
         if (text_score > 0.0f) {
-          // Sharp text/graphics on flat backgrounds have broadband DCT spectra
-          // that mimic noisy texture; prevent AQ from over-quantizing them.
           float target_ls = is_luma ? 0.85f : 0.95f;
           if (lambda_scale > target_ls) {
             lambda_scale += text_score * (target_ls - lambda_scale);
@@ -1636,9 +1694,6 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
                                  is_luma, has_clip);
         }
         if (do_dering_refine) {
-          // Gentle distance-adaptive deringing ramp restricted to slow-gradient
-          // boundary blocks: 0.15 at high quality (d<=1.5), ramping gently up
-          // to 0.55 at coarse low qualities.
           const float auto_dering =
               Clamp(0.15f + 0.08f * std::max(0.0f, distance - 1.5f), 0.15f, 0.55f);
           RefineGradientEdgeRinging(raw_cblock, cblock, qmc, qtable->quantval,
@@ -1649,40 +1704,119 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
         if (do_spatial_refine || do_dering_refine) {
           prev_col_valid = false;
         } else if (do_seam_refine) {
-          float raw_dct[DCTSIZE2];
-          float cur_dct[DCTSIZE2];
-          raw_dct[0] =
+          const float raw_dc =
               128.0f + static_cast<float>(raw_cblock[0]) * (1.0f / 128.0f);
-          cur_dct[0] =
+          const float cur_dc =
               128.0f + static_cast<float>(cblock[0]) *
                            (static_cast<float>(qtable->quantval[0]) * 0.125f);
-          for (int z = 1; z < DCTSIZE2; ++z) {
-            int k = kJPEGNaturalOrder[z];
-            raw_dct[k] = static_cast<float>(raw_cblock[z]) * (1.0f / 128.0f);
-            cur_dct[k] = static_cast<float>(cblock[z]) *
-                         (static_cast<float>(qtable->quantval[k]) * 0.125f);
-          }
-          HWY_ALIGN float orig_px[DCTSIZE2];
-          HWY_ALIGN float rec_px[DCTSIZE2];
-          SeparableIdctFromNatural(raw_dct, orig_px);
-          SeparableIdctFromNatural(cur_dct, rec_px);
+          const bool raw_dc_only =
+              (!block_ac_energy.empty() && block_ac_energy[bidx] == 0.0f);
+          const bool cur_dc_only = AllAcZeroSIMD(cblock);
+          const bool has_left = (bx > 0 && prev_col_valid);
+          const bool has_top = (by > 0 && prev_row_valid[bx] != 0);
 
-          bool has_left = (bx > 0 && prev_col_valid);
-          bool has_top = (by > 0 && prev_row_valid[bx] != 0);
-          if (has_left || has_top) {
-            RefineGradientSeamBlock(
-                orig_px, rec_px, cblock, qtable->quantval, prices[tbl], weights,
-                base_lambda * lambda_scale, has_left, prev_col_rec_right,
-                prev_col_orig_right, has_top, &prev_row_rec_bot[bx * 8],
-                &prev_row_orig_bot[bx * 8], /*seam_weight=*/3.5f);
+          // Fast path for DC-only smooth chroma blocks: check the exact
+          // cross-seam discontinuity gate BEFORE materializing 64-float pixel
+          // planes or calling RefineGradientSeamBlock.
+          bool skip_seam = false;
+          if (raw_dc_only && cur_dc_only) {
+            if (!has_left && !has_top) {
+              skip_seam = true;
+            } else {
+              static constexpr float kMaxSeamJump = 14.0f;
+              int active_seam = 0;
+              float seam_err2 = 0.0f;
+              if (has_left) {
+                for (int y = 0; y < 8; ++y) {
+                  float diff = raw_dc - prev_col_orig_right[y];
+                  if (std::abs(diff) <= kMaxSeamJump) {
+                    float tgt = (0.75f * prev_col_rec_right[y] +
+                                 0.25f * prev_col_orig_right[y]) +
+                                diff;
+                    float e = cur_dc - tgt;
+                    seam_err2 += e * e;
+                    ++active_seam;
+                  }
+                }
+              }
+              if (has_top) {
+                const float* top_rec = &prev_row_rec_bot[bx * 8];
+                const float* top_orig = &prev_row_orig_bot[bx * 8];
+                for (int x = 0; x < 8; ++x) {
+                  float diff = raw_dc - top_orig[x];
+                  if (std::abs(diff) <= kMaxSeamJump) {
+                    float tgt = (0.75f * top_rec[x] + 0.25f * top_orig[x]) + diff;
+                    float e = cur_dc - tgt;
+                    seam_err2 += e * e;
+                    ++active_seam;
+                  }
+                }
+              }
+              if (active_seam < 3 ||
+                  seam_err2 < 0.50f * static_cast<float>(active_seam)) {
+                skip_seam = true;
+              }
+            }
           }
-          for (int y = 0; y < 8; ++y) {
-            prev_col_rec_right[y] = rec_px[y * 8 + 7];
-            prev_col_orig_right[y] = orig_px[y * 8 + 7];
-          }
-          for (int x = 0; x < 8; ++x) {
-            cur_row_rec_bot[bx * 8 + x] = rec_px[7 * 8 + x];
-            cur_row_orig_bot[bx * 8 + x] = orig_px[7 * 8 + x];
+
+          if (skip_seam) {
+            const auto vrec = Set(df, cur_dc);
+            const auto vorig = Set(df, raw_dc);
+            for (size_t i = 0; i < 8; i += N) {
+              StoreU(vrec, df, prev_col_rec_right + i);
+              StoreU(vorig, df, prev_col_orig_right + i);
+              StoreU(vrec, df, &cur_row_rec_bot[bx * 8 + i]);
+              StoreU(vorig, df, &cur_row_orig_bot[bx * 8 + i]);
+            }
+          } else {
+            HWY_ALIGN float orig_px[DCTSIZE2];
+            HWY_ALIGN float rec_px[DCTSIZE2];
+            if (raw_dc_only) {
+              const auto vdc = Set(df, raw_dc);
+              for (size_t i = 0; i < DCTSIZE2; i += N) {
+                Store(vdc, df, orig_px + i);
+              }
+            } else {
+              float raw_dct[DCTSIZE2];
+              raw_dct[0] = raw_dc;
+              for (int z = 1; z < DCTSIZE2; ++z) {
+                raw_dct[kJPEGNaturalOrder[z]] =
+                    static_cast<float>(raw_cblock[z]) * (1.0f / 128.0f);
+              }
+              SeparableIdctFromNatural(raw_dct, orig_px);
+            }
+            if (cur_dc_only) {
+              const auto vdc = Set(df, cur_dc);
+              for (size_t i = 0; i < DCTSIZE2; i += N) {
+                Store(vdc, df, rec_px + i);
+              }
+            } else {
+              float cur_dct[DCTSIZE2];
+              cur_dct[0] = cur_dc;
+              for (int z = 1; z < DCTSIZE2; ++z) {
+                int k = kJPEGNaturalOrder[z];
+                cur_dct[k] = static_cast<float>(cblock[z]) *
+                             (static_cast<float>(qtable->quantval[k]) * 0.125f);
+              }
+              SeparableIdctFromNatural(cur_dct, rec_px);
+            }
+
+            if (has_left || has_top) {
+              RefineGradientSeamBlock(
+                  orig_px, rec_px, cblock, qtable->quantval, prices[tbl],
+                  weights, base_lambda * lambda_scale, has_left,
+                  prev_col_rec_right, prev_col_orig_right, has_top,
+                  &prev_row_rec_bot[bx * 8], &prev_row_orig_bot[bx * 8],
+                  /*seam_weight=*/3.5f);
+            }
+            for (int y = 0; y < 8; ++y) {
+              prev_col_rec_right[y] = rec_px[y * 8 + 7];
+              prev_col_orig_right[y] = orig_px[y * 8 + 7];
+            }
+            for (int x = 0; x < 8; ++x) {
+              cur_row_rec_bot[bx * 8 + x] = rec_px[7 * 8 + x];
+              cur_row_orig_bot[bx * 8 + x] = orig_px[7 * 8 + x];
+            }
           }
           prev_col_valid = true;
           cur_row_valid[bx] = 1;
@@ -1695,6 +1829,105 @@ void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
       prev_row_valid.swap(cur_row_valid);
     }
   }
+}
+
+// NOLINTNEXTLINE(google-readability-namespace-comments)
+}  // namespace HWY_NAMESPACE
+}  // namespace jpegli
+HWY_AFTER_NAMESPACE();
+
+#if HWY_ONCE
+namespace jpegli {
+namespace {
+HWY_EXPORT(ComputePSNR);
+HWY_EXPORT(ReQuantizeCoeffs);
+HWY_EXPORT(TrellisQuantizeCoeffsImpl);
+
+void ReQuantizeCoeffs(j_compress_ptr cinfo) {
+  HWY_DYNAMIC_DISPATCH(ReQuantizeCoeffs)(cinfo);
+}
+
+float ComputePSNR(j_compress_ptr cinfo, int sampling) {
+  return HWY_DYNAMIC_DISPATCH(ComputePSNR)(cinfo, sampling);
+}
+
+void UpdateDistance(j_compress_ptr cinfo, float distance) {
+  cinfo->master->distance = distance;
+  float distances[NUM_QUANT_TBLS] = {distance, distance, distance};
+  SetQuantMatrices(cinfo, distances, /*add_two_chroma_tables=*/true);
+}
+
+
+#define PSNR_SEARCH_DBG 0
+
+float FindDistanceForPSNR(j_compress_ptr cinfo) {
+  constexpr int kMaxIters = 20;
+  const float psnr_target = cinfo->master->psnr_target;
+  const float tolerance = cinfo->master->psnr_tolerance;
+  const float min_dist = cinfo->master->min_distance;
+  const float max_dist = cinfo->master->max_distance;
+  float d = Clamp(1.0f, min_dist, max_dist);
+  for (int sampling : {4, 1}) {
+    float best_diff = std::numeric_limits<float>::max();
+    float best_distance = 0.0f;
+    float best_psnr = 0.0;
+    float dmin = min_dist;
+    float dmax = max_dist;
+    bool found_lower_bound = false;
+    bool found_upper_bound = false;
+    for (int i = 0; i < kMaxIters; ++i) {
+      UpdateDistance(cinfo, d);
+      float psnr = ComputePSNR(cinfo, sampling);
+      if (psnr > psnr_target) {
+        dmin = d;
+        found_lower_bound = true;
+      } else {
+        dmax = d;
+        found_upper_bound = true;
+      }
+#if (PSNR_SEARCH_DBG > 1)
+      printf("sampling %d iter %2d d %7.4f psnr %.2f", sampling, i, d, psnr);
+      if (found_upper_bound && found_lower_bound) {
+        printf("    d-interval: [ %7.4f .. %7.4f ]", dmin, dmax);
+      }
+      printf("\n");
+#endif
+      float diff = std::abs(psnr - psnr_target);
+      if (diff < best_diff) {
+        best_diff = diff;
+        best_distance = d;
+        best_psnr = psnr;
+      }
+      if (diff < tolerance * psnr_target || dmin == dmax) {
+        break;
+      }
+      if (!found_lower_bound || !found_upper_bound) {
+        d *= std::exp(0.15f * (psnr - psnr_target));
+      } else {
+        d = 0.5f * (dmin + dmax);
+      }
+      d = Clamp(d, min_dist, max_dist);
+    }
+    d = best_distance;
+    if (sampling == 1 && PSNR_SEARCH_DBG) {
+      printf("Final PSNR %.2f at distance %.4f\n", best_psnr, d);
+    } else {
+      (void)best_psnr;
+    }
+  }
+  return d;
+}
+
+}  // namespace
+
+void QuantizetoPSNR(j_compress_ptr cinfo) {
+  float distance = FindDistanceForPSNR(cinfo);
+  UpdateDistance(cinfo, distance);
+  ReQuantizeCoeffs(cinfo);
+}
+
+void TrellisQuantizeCoeffs(j_compress_ptr cinfo) {
+  HWY_DYNAMIC_DISPATCH(TrellisQuantizeCoeffsImpl)(cinfo);
 }
 
 }  // namespace jpegli
