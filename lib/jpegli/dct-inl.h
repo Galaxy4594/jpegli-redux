@@ -454,22 +454,28 @@ JPEGLI_INLINE void ContinueWhiteClipLuma(const float* JPEGLI_RESTRICT pixels,
 // marks Luma blocks with clipped pure-white/pure-black boundaries.
 JPEGLI_INLINE uint8_t ComputeTextBlockFlags(const float* JPEGLI_RESTRICT pixels,
                                             size_t stride, bool is_luma) {
-  float vmin = pixels[0];
-  float vmax = pixels[0];
+  const HWY_CAPPED(float, 8) df;
+  const size_t N = Lanes(df);
+  auto v_min = LoadU(df, pixels);
+  auto v_max = v_min;
   int white_count = 0;
   int black_count = 0;
+  const auto v_white = Set(df, 254.5f);
+  const auto v_black = Set(df, 0.5f);
   for (int y = 0; y < 8; ++y) {
     const float* row = pixels + y * stride;
-    for (int x = 0; x < 8; ++x) {
-      float v = row[x];
-      if (v < vmin) vmin = v;
-      if (v > vmax) vmax = v;
+    for (size_t x = 0; x < 8; x += N) {
+      const auto v = LoadU(df, row + x);
+      v_min = Min(v_min, v);
+      v_max = Max(v_max, v);
       if (is_luma) {
-        if (v >= 254.5f) ++white_count;
-        else if (v <= 0.5f) ++black_count;
+        white_count += static_cast<int>(CountTrue(df, Ge(v, v_white)));
+        black_count += static_cast<int>(CountTrue(df, Le(v, v_black)));
       }
     }
   }
+  const float vmin = GetLane(MinOfLanes(df, v_min));
+  const float vmax = GetLane(MaxOfLanes(df, v_max));
   uint8_t clip_flag = 0;
   if (is_luma) {
     bool has_w = (white_count >= 2 && white_count < 64 && vmin <= 235.0f);
