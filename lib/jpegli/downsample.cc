@@ -19,6 +19,7 @@
 
 #include "lib/jpegli/encode_internal.h"
 #include "lib/jpegli/error.h"
+#include "lib/jpegli/scoped_thread_pool.h"
 
 HWY_BEFORE_NAMESPACE();
 namespace jpegli {
@@ -293,6 +294,15 @@ void DownsampleInputBuffer(j_compress_ptr cinfo) {
   const size_t y0 = m->next_iMCU_row * iMCU_height;
   const size_t y1 = y0 + iMCU_height;
   const size_t xsize_padded = m->xsize_blocks * DCTSIZE;
+
+  struct DownsampleJob {
+    int c;
+    int v_factor;
+    size_t y_in;
+    size_t y_out;
+  };
+  DownsampleJob jobs[kMaxComponents * MAX_SAMP_FACTOR * DCTSIZE];
+  size_t num_jobs = 0;
   for (int c = 0; c < cinfo->num_components; c++) {
     jpeg_component_info* comp = &cinfo->comp_info[c];
     const int h_factor = cinfo->max_h_samp_factor / comp->h_samp_factor;
@@ -300,17 +310,49 @@ void DownsampleInputBuffer(j_compress_ptr cinfo) {
     if (h_factor == 1 && v_factor == 1) {
       continue;
     }
-    auto& input = *m->smooth_input[c];
-    auto& output = *m->raw_data[c];
     const size_t y_out0 = y0 / v_factor;
-    float* rows_in[MAX_SAMP_FACTOR];
     for (size_t y_in = y0, y_out = y_out0; y_in < y1;
          y_in += v_factor, ++y_out) {
-      for (int iy = 0; iy < v_factor; ++iy) {
-        rows_in[iy] = input.Row(y_in + iy);
+      jobs[num_jobs++] = {c, v_factor, y_in, y_out};
+    }
+  }
+  if (num_jobs == 0) return;
+
+  ScopedThreadPool* pool_ptr =
+      (xsize_padded >= 1024 && num_jobs >= 4)
+          ? GetOrCreateEncodeThreadPool(cinfo, 12)
+          : nullptr;
+  const size_t nt =
+      (pool_ptr && pool_ptr->NumThreads() > 1)
+          ? std::min<size_t>({pool_ptr->NumThreads(), num_jobs, 4})
+          : 1;
+  if (nt > 1) {
+    pool_ptr->RunN(nt, [&](size_t tid, size_t nthreads) {
+      const size_t j0 = (num_jobs * tid) / nthreads;
+      const size_t j1 = (num_jobs * (tid + 1)) / nthreads;
+      float* rows_in[MAX_SAMP_FACTOR];
+      for (size_t j = j0; j < j1; ++j) {
+        const DownsampleJob& job = jobs[j];
+        auto& input = *m->smooth_input[job.c];
+        auto& output = *m->raw_data[job.c];
+        for (int iy = 0; iy < job.v_factor; ++iy) {
+          rows_in[iy] = input.Row(job.y_in + iy);
+        }
+        (*m->downsample_method[job.c])(rows_in, xsize_padded,
+                                       output.Row(job.y_out));
       }
-      float* row_out = output.Row(y_out);
-      (*m->downsample_method[c])(rows_in, xsize_padded, row_out);
+    });
+  } else {
+    float* rows_in[MAX_SAMP_FACTOR];
+    for (size_t j = 0; j < num_jobs; ++j) {
+      const DownsampleJob& job = jobs[j];
+      auto& input = *m->smooth_input[job.c];
+      auto& output = *m->raw_data[job.c];
+      for (int iy = 0; iy < job.v_factor; ++iy) {
+        rows_in[iy] = input.Row(job.y_in + iy);
+      }
+      (*m->downsample_method[job.c])(rows_in, xsize_padded,
+                                     output.Row(job.y_out));
     }
   }
 }
