@@ -427,6 +427,8 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
     jpegli_set_defaults(&cinfo);
     if (jpeg_settings.rgb) {
       jpegli_set_colorspace(&cinfo, JCS_RGB);
+    } else if (jpeg_settings.yuv) {
+      cinfo.master->force_yuv = true;
     }
     // All factors need to be specified to subsample the blue channel
     // for XYB. H and V are swapped between YCbCr and XYB.

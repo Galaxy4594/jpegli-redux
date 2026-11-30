@@ -81,6 +81,11 @@ struct Args {
                            "Compress in RGB colorspace (very inefficient)",
                            &settings.rgb, &SetBooleanTrue, 1);
 
+    cmdline->AddOptionFlag(
+        '\0', "yuv",
+        "Compress in YCbCr colorspace (disables auto RGB at quality 100 / distance 0)",
+        &settings.yuv, &SetBooleanTrue, 1);
+
     cmdline->AddOptionFlag('\0', "sharp_yuv",
                            "Use true linear-light sharp YUV downsampling for 4:2:0",
                            &settings.use_sharpyuv, &SetBooleanTrue, 1);
@@ -204,8 +209,10 @@ bool ValidateArgs(const Args& args) {
     fprintf(stderr, "Invalid --quality argument\n");
     return false;
   }
-  if (settings.rgb && settings.xyb) {
-    fprintf(stderr, "Cannot specify both --rgb and --xyb\n");
+  if ((settings.rgb ? 1 : 0) + (settings.xyb ? 1 : 0) +
+          (settings.yuv ? 1 : 0) >
+      1) {
+    fprintf(stderr, "Cannot specify more than one of --rgb, --xyb, and --yuv\n");
     return false;
   }
   std::string cs = settings.chroma_subsampling;
@@ -386,8 +393,8 @@ int CJpegliMain(int argc, const char* argv[]) {
     effective_subsampling = "444";
   }
 
-  if (!args.settings.rgb && !args.settings.xyb && calculated_distance <= 0.01f &&
-      ppf.info.num_color_channels >= 3) {
+  if (!args.settings.rgb && !args.settings.xyb && !args.settings.yuv &&
+      calculated_distance <= 0.01f && ppf.info.num_color_channels >= 3) {
     heuristic_rgb_applied = true;
   }
 

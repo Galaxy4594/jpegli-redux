@@ -78,6 +78,7 @@ struct jpeg_comp_master {
   bool use_adaptive_quantization;
   int adaptive_quantization_mode;
   bool chroma_subsampling_set_by_cli = false;
+  bool force_yuv = false;
   bool use_sharpyuv;
   bool visual_energy_correction;
   bool energy_based_rdoq;

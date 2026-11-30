@@ -735,6 +735,7 @@ void jpegli_CreateCompress(j_compress_ptr cinfo, int version,
   cinfo->master->use_adaptive_quantization = true;
   cinfo->master->adaptive_quantization_mode = 2;
   cinfo->master->chroma_subsampling_set_by_cli = false;
+  cinfo->master->force_yuv = false;
   cinfo->master->use_sharpyuv = false;
   cinfo->master->visual_energy_correction = true;
   cinfo->master->energy_based_rdoq = true;
@@ -894,7 +895,7 @@ static void ApplyDistanceHeuristics(j_compress_ptr cinfo, float distance) {
   }
   // At quality 100 (distance 0) auto select RGB colorspace.
   if (distance <= 0.01f && cinfo->in_color_space == JCS_RGB &&
-      cinfo->jpeg_color_space != JCS_RGB) {
+      cinfo->jpeg_color_space != JCS_RGB && !cinfo->master->force_yuv) {
     cinfo->jpeg_color_space = JCS_RGB;
     cinfo->write_Adobe_marker = TRUE;
     cinfo->comp_info[0].component_id = 'R';

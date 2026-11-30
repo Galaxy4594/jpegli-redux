@@ -25,6 +25,7 @@ class PackedPixelFile;
 struct JpegSettings {
   bool xyb = false;
   bool rgb = false;
+  bool yuv = false;
   bool use_sharpyuv = false;
   size_t target_size = 0;
   float quality = 0.0f;
