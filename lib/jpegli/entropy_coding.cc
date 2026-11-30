@@ -7,10 +7,12 @@
 #include "lib/jpegli/entropy_coding.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <thread>
 #include <vector>
 
 #include "lib/base/bits.h"
@@ -22,6 +24,7 @@
 #include "lib/jpegli/error.h"
 #include "lib/jpegli/huffman.h"
 #include "lib/jpegli/memory_manager.h"
+#include "lib/jpegli/scoped_thread_pool.h"
 
 #ifndef JPEGLI_ENTROPY_OPT_SHARED_
 #define JPEGLI_ENTROPY_OPT_SHARED_
@@ -164,16 +167,20 @@ HWY_INLINE int PopCount64SIMD(uint64_t v) {
 }
 
 void PrepareACSampleSIMD(j_compress_ptr cinfo, int comp_idx, size_t stride,
-                         std::vector<PreparedACBlock>* sample) {
+                         JDIMENSION y0, JDIMENSION y1, PreparedACBlock* out) {
   jpeg_comp_master* m = cinfo->master;
   const jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
-  size_t idx = 0;
-  for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
+  const size_t w_blk = comp->width_in_blocks;
+  for (JDIMENSION by = y0; by < y1; ++by) {
     JBLOCKARRAY blocks = (*cinfo->mem->access_virt_barray)(
         reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx], by,
         1, FALSE);
-    for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx, ++idx) {
-      if ((idx % stride) != 0) continue;
+    size_t idx = static_cast<size_t>(by) * w_blk;
+    const size_t rem = idx % stride;
+    JDIMENSION bx = (rem == 0) ? 0 : static_cast<JDIMENSION>(stride - rem);
+    idx += bx;
+    for (; bx < comp->width_in_blocks;
+         bx += static_cast<JDIMENSION>(stride), idx += stride) {
       const coeff_t* blk = &blocks[0][bx][0];
       PreparedACBlock pb = {};
       ComputeACMultiMasksSIMD(blk, pb.nonzero);
@@ -186,7 +193,7 @@ void PrepareACSampleSIMD(j_compress_ptr cinfo, int comp_idx, size_t stride,
         pb.set_size(k, static_cast<uint8_t>(
                            jpegli::FloorLog2Nonzero<uint32_t>(a) + 1));
       }
-      sample->push_back(pb);
+      out[idx / stride] = pb;
     }
   }
 }
@@ -1395,15 +1402,27 @@ void OptimizeProgressiveScanScript(j_compress_ptr cinfo) {
     new_scans.push_back(si);
   }
 
-  for (int c = 0; c < cinfo->num_components; ++c) {
+  const int ncomp = cinfo->num_components;
+  struct CompOptState {
+    size_t stride = 1;
+    size_t sampled_restart = 0;
+    std::vector<PreparedACBlock> sample;
+    std::vector<std::vector<CandidateScan>> candidates;
+    std::vector<CandidateScan> first_groups[4];
+    std::vector<uint64_t> first_group_costs[4];
+    std::vector<CandidateScan> ref_scans;
+    std::vector<uint64_t> ref_costs;
+  };
+  std::vector<CompOptState> comps(ncomp);
+  size_t total_all_blocks = 0;
+  for (int c = 0; c < ncomp; ++c) {
     const jpeg_component_info* comp = &cinfo->comp_info[c];
     const size_t total_blocks =
         static_cast<size_t>(comp->height_in_blocks) * comp->width_in_blocks;
-    const size_t stride = total_blocks > 256 ? kRaceStride : 1;
-    std::vector<PreparedACBlock> sample;
-    sample.reserve(DivCeil(total_blocks, stride));
-
-    HWY_DYNAMIC_DISPATCH(PrepareACSampleSIMD)(cinfo, c, stride, &sample);
+    total_all_blocks += total_blocks;
+    auto& st = comps[c];
+    st.stride = total_blocks > 256 ? kRaceStride : 1;
+    st.sample.resize(DivCeil(total_blocks, st.stride));
 
     size_t restart_interval = 0;
     if (cinfo->restart_in_rows <= 0) {
@@ -1413,49 +1432,112 @@ void OptimizeProgressiveScanScript(j_compress_ptr cinfo) {
           static_cast<size_t>(comp->width_in_blocks) * cinfo->restart_in_rows,
           65535u);
     }
-    size_t sampled_restart =
-        restart_interval > 0 ? DivCeil(restart_interval, stride) : 0;
-
-    const auto candidates = BuildCandidateACScripts(c == 0);
-    std::vector<std::pair<CandidateScan, uint64_t>> cache;
-    cache.reserve(64);
-    // Group all unique first-AC scans (ah == 0) by `al` so each `al` is
-    // counted in a single pass over `sample` instead of once per band.
-    std::vector<CandidateScan> first_groups[4];
-    for (const auto& script : candidates) {
+    st.sampled_restart =
+        restart_interval > 0 ? DivCeil(restart_interval, st.stride) : 0;
+    st.candidates = BuildCandidateACScripts(c == 0);
+    for (const auto& script : st.candidates) {
       for (const auto& sc : script) {
         if (sc.ah == 0 && sc.al < 4) {
-          auto& grp = first_groups[sc.al];
+          auto& grp = st.first_groups[sc.al];
           if (std::find(grp.begin(), grp.end(), sc) == grp.end()) {
             grp.push_back(sc);
+          }
+        } else {
+          if (std::find(st.ref_scans.begin(), st.ref_scans.end(), sc) ==
+              st.ref_scans.end()) {
+            st.ref_scans.push_back(sc);
           }
         }
       }
     }
-    std::vector<uint64_t> group_costs;
-    for (int al = 0; al < 4; ++al) {
-      if (first_groups[al].empty()) continue;
-      HWY_DYNAMIC_DISPATCH(CostFirstACScansSinglePassSIMD)(
-          sample, first_groups[al], sampled_restart, stride, &group_costs);
-      for (size_t i = 0; i < first_groups[al].size(); ++i) {
-        cache.emplace_back(first_groups[al][i], group_costs[i]);
+    st.ref_costs.assign(st.ref_scans.size(), 0);
+  }
+
+  const unsigned hw_threads = std::thread::hardware_concurrency();
+  const size_t num_threads =
+      (total_all_blocks >= 4096 && hw_threads > 1)
+          ? std::min<size_t>(hw_threads, 12)
+          : 1;
+  ScopedThreadPool pool(num_threads);
+
+  // Phase 1: Prepare AC bitmasks/bit-lengths in parallel across rows.
+  pool.Run([&](size_t tid, size_t nt) {
+    for (int c = 0; c < ncomp; ++c) {
+      const jpeg_component_info* comp = &cinfo->comp_info[c];
+      const JDIMENSION h = comp->height_in_blocks;
+      const JDIMENSION y0 =
+          static_cast<JDIMENSION>((static_cast<uint64_t>(h) * tid) / nt);
+      const JDIMENSION y1 =
+          static_cast<JDIMENSION>((static_cast<uint64_t>(h) * (tid + 1)) / nt);
+      if (y0 < y1) {
+        HWY_DYNAMIC_DISPATCH(PrepareACSampleSIMD)(
+            cinfo, c, comps[c].stride, y0, y1, comps[c].sample.data());
       }
+    }
+  });
+
+  // Phase 2: Cost all unique first-AC groups and refinement scans in parallel
+  // (luma tasks queued first so heavy work starts immediately).
+  struct CostTask {
+    int c;
+    int al;  // >= 0 for first_groups[al], -1 for ref_scans[idx]
+    size_t ref_idx;
+  };
+  std::vector<CostTask> tasks;
+  tasks.reserve(32);
+  for (int c = 0; c < ncomp; ++c) {
+    for (int al = 0; al < 4; ++al) {
+      if (!comps[c].first_groups[al].empty()) {
+        tasks.push_back({c, al, 0});
+      }
+    }
+    for (size_t r = 0; r < comps[c].ref_scans.size(); ++r) {
+      tasks.push_back({c, -1, r});
+    }
+  }
+  std::atomic<size_t> next_task(0);
+  pool.Run([&](size_t /*tid*/, size_t /*nt*/) {
+    for (;;) {
+      size_t idx = next_task.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= tasks.size()) break;
+      const CostTask& t = tasks[idx];
+      auto& st = comps[t.c];
+      if (t.al >= 0) {
+        HWY_DYNAMIC_DISPATCH(CostFirstACScansSinglePassSIMD)(
+            st.sample, st.first_groups[t.al], st.sampled_restart, st.stride,
+            &st.first_group_costs[t.al]);
+      } else {
+        st.ref_costs[t.ref_idx] = HWY_DYNAMIC_DISPATCH(CostACScanSIMD)(
+            st.sample, st.ref_scans[t.ref_idx], st.sampled_restart, st.stride);
+      }
+    }
+  });
+
+  // Phase 3: Deterministic script selection using the precomputed scan costs.
+  for (int c = 0; c < ncomp; ++c) {
+    const auto& st = comps[c];
+    std::vector<std::pair<CandidateScan, uint64_t>> cache;
+    cache.reserve(64);
+    for (int al = 0; al < 4; ++al) {
+      for (size_t i = 0; i < st.first_groups[al].size(); ++i) {
+        cache.emplace_back(st.first_groups[al][i], st.first_group_costs[al][i]);
+      }
+    }
+    for (size_t r = 0; r < st.ref_scans.size(); ++r) {
+      cache.emplace_back(st.ref_scans[r], st.ref_costs[r]);
     }
     const auto get_cost = [&](const CandidateScan& sc) -> uint64_t {
       for (const auto& entry : cache) {
         if (entry.first == sc) return entry.second;
       }
-      uint64_t cost = HWY_DYNAMIC_DISPATCH(CostACScanSIMD)(
-          sample, sc, sampled_restart, stride);
-      cache.emplace_back(sc, cost);
-      return cost;
+      return 0;
     };
 
     uint64_t best_cost = std::numeric_limits<uint64_t>::max();
     size_t best_idx = 0;
-    for (size_t i = 0; i < candidates.size(); ++i) {
+    for (size_t i = 0; i < st.candidates.size(); ++i) {
       uint64_t total = 0;
-      for (const auto& sc : candidates[i]) {
+      for (const auto& sc : st.candidates[i]) {
         total += get_cost(sc);
       }
       if (total < best_cost) {
@@ -1464,7 +1546,7 @@ void OptimizeProgressiveScanScript(j_compress_ptr cinfo) {
       }
     }
 
-    for (const auto& sc : candidates[best_idx]) {
+    for (const auto& sc : st.candidates[best_idx]) {
       jpeg_scan_info si = {};
       si.comps_in_scan = 1;
       si.component_index[0] = c;

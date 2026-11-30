@@ -198,6 +198,7 @@ set(JPEGLI_INTERNAL_JPEGLI_SOURCES
   jpegli/quant.h
   jpegli/render.cc
   jpegli/render.h
+  jpegli/scoped_thread_pool.h
   jpegli/sharp_yuv.cc
   jpegli/sharp_yuv.h
   jpegli/simd.cc
