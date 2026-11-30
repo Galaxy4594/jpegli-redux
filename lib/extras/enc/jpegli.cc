@@ -35,6 +35,7 @@
 #include "lib/jpegli/common.h"
 #include "lib/jpegli/encode.h"
 #include "lib/jpegli/encode_internal.h"
+#include "lib/jpegli/scoped_thread_pool.h"
 #include "lib/jpegli/types.h"
 
 namespace jpegli {
@@ -328,27 +329,58 @@ Status EncodeJpegToTargetSize(const PackedPixelFile& ppf,
 
 float DetectSaturatedRedChromaScale(const PackedPixelFile& ppf) {
   static constexpr int kSaturatedRedCr = 90;
+  static constexpr int kSaturatedRedThresholdFixed =
+      kSaturatedRedCr * 32768 - 16384;  // 2932736: ((|cr| + 16384) >> 15) >= 90
   static constexpr float kSaturatedRedChromaScale = 0.85f;
-  uint64_t hist[129] = {};
+  uint64_t above_90 = 0;
   uint64_t total = 0;
+  const unsigned hw_threads = std::thread::hardware_concurrency();
   for (const auto& frame : ppf.frames) {
     const PackedImage& img = frame.color;
     const size_t nc = img.format.num_channels;
     if (nc < 3) continue;
+    const size_t num_rows = (img.ysize + 3) / 4;
     if (img.format.data_type == JPEGLI_TYPE_UINT8) {
       const uint8_t* base = reinterpret_cast<const uint8_t*>(img.pixels());
-      for (size_t y = 0; y < img.ysize; y += 4) {
-        const uint8_t* p = base + y * img.stride;
-        for (size_t x = 0; x < img.xsize; ++x, p += nc) {
-          int cr = 16384 * static_cast<int>(p[0]) -
-                   13720 * static_cast<int>(p[1]) -
-                   2664 * static_cast<int>(p[2]);
-          int mag = ((cr < 0 ? -cr : cr) + 16384) >> 15;
-          if (mag > 128) mag = 128;
-          ++hist[mag];
+      const size_t nt =
+          (num_rows * img.xsize >= 131072 && hw_threads > 1)
+              ? std::min<size_t>(hw_threads, 8)
+              : 1;
+      if (nt == 1) {
+        uint64_t sat = 0;
+        for (size_t ri = 0; ri < num_rows; ++ri) {
+          const uint8_t* p = base + (ri * 4) * img.stride;
+          for (size_t x = 0; x < img.xsize; ++x, p += nc) {
+            int cr = 16384 * static_cast<int>(p[0]) -
+                     13720 * static_cast<int>(p[1]) -
+                     2664 * static_cast<int>(p[2]);
+            int acr = cr < 0 ? -cr : cr;
+            sat += static_cast<uint64_t>(acr >= kSaturatedRedThresholdFixed);
+          }
         }
-        total += img.xsize;
+        above_90 += sat;
+      } else {
+        std::vector<uint64_t> partial(nt, 0);
+        ScopedThreadPool pool(nt);
+        pool.Run([&](size_t tid, size_t nthreads) {
+          const size_t r0 = (num_rows * tid) / nthreads;
+          const size_t r1 = (num_rows * (tid + 1)) / nthreads;
+          uint64_t sat = 0;
+          for (size_t ri = r0; ri < r1; ++ri) {
+            const uint8_t* p = base + (ri * 4) * img.stride;
+            for (size_t x = 0; x < img.xsize; ++x, p += nc) {
+              int cr = 16384 * static_cast<int>(p[0]) -
+                       13720 * static_cast<int>(p[1]) -
+                       2664 * static_cast<int>(p[2]);
+              int acr = cr < 0 ? -cr : cr;
+              sat += static_cast<uint64_t>(acr >= kSaturatedRedThresholdFixed);
+            }
+          }
+          partial[tid] = sat;
+        });
+        for (uint64_t v : partial) above_90 += v;
       }
+      total += num_rows * img.xsize;
     } else {
       for (size_t y = 0; y < img.ysize; y += 4) {
         for (size_t x = 0; x < img.xsize; ++x) {
@@ -357,22 +389,16 @@ float DetectSaturatedRedChromaScale(const PackedPixelFile& ppf) {
           float b = img.GetPixelValue(y, x, 2);
           float cr = 255.0f * (0.5f * r - 0.418688f * g - 0.081312f * b);
           int mag = static_cast<int>(std::abs(cr) + 0.5f);
-          if (mag > 128) mag = 128;
-          ++hist[mag];
+          if (mag >= kSaturatedRedCr) ++above_90;
           ++total;
         }
       }
     }
   }
   if (total == 0) return 1.0f;
-  uint64_t below = 0;
-  for (int m = 0; m <= 128; ++m) {
-    below += hist[m];
-    if (below * 100 > total * 99) {
-      return (m >= kSaturatedRedCr) ? kSaturatedRedChromaScale : 1.0f;
-    }
-  }
-  return 1.0f;
+  // Equivalent to smallest m with count(mag <= m) * 100 > total * 99 being >= 90:
+  // count(mag <= 89) * 100 <= total * 99 <=> above_90 * 100 >= total.
+  return (above_90 * 100 >= total) ? kSaturatedRedChromaScale : 1.0f;
 }
 
 float DetectColorShiftCorrection(const PackedPixelFile& ppf, bool is_444,
@@ -465,13 +491,8 @@ float DetectColorShiftCorrection(const PackedPixelFile& ppf, bool is_444,
       // Pure fixed-point integer path (scale = 255 * 256 = 65280) to avoid
       // per-pixel float conversions on large 8-bit RGB images.
       const uint8_t* u8_base = reinterpret_cast<const uint8_t*>(img.pixels());
-      std::vector<int32_t> cb_i_cur(cw);
-      std::vector<int32_t> cb_i_next(cw);
-      std::vector<int32_t> cr_i_cur(cw);
-      std::vector<int32_t> cr_i_next(cw);
-      std::vector<int32_t> cb_i_min(cw);
-      std::vector<int32_t> sp_i_cur(cw);
       const size_t step2 = 2 * nc;
+      const size_t num_cell_rows = (ch + row_stride - 1) / row_stride;
 
       auto is_sat_y_u8 = [](int r, int g, int b) -> uint8_t {
         int rg_min = r < g ? r : g;
@@ -514,44 +535,78 @@ float DetectColorShiftCorrection(const PackedPixelFile& ppf, bool is_444,
         }
       };
 
-      for (size_t cy = 0; cy < ch; cy += row_stride) {
-        scan_u8_row(cy, cb_i_cur.data(), cr_i_cur.data(), cb_i_min.data(),
-                    sp_i_cur.data(), sat_y_cnt_cur.data());
-        const bool has_next = (cy + 1 < ch);
-        if (has_next) {
-          scan_u8_row(cy + 1, cb_i_next.data(), cr_i_next.data(), nullptr,
-                      nullptr, nullptr);
-        }
-        for (size_t cx = 0; cx < cw; ++cx) {
-          ++total_cells;
-          const uint8_t ycnt = sat_y_cnt_cur[cx];
-          if (ycnt > 0 && (ycnt < 4 || sp_i_cur[cx] > 2611)) {
-            ++thin_yellow_cells;
-          }
-          int32_t cb_hf = 0;
-          int32_t cr_hf = 0;
-          if (cx + 1 < cw) {
-            int32_t dcb = cb_i_cur[cx + 1] - cb_i_cur[cx];
-            int32_t dcr = cr_i_cur[cx + 1] - cr_i_cur[cx];
-            cb_hf = dcb < 0 ? -dcb : dcb;
-            cr_hf = dcr < 0 ? -dcr : dcr;
-          }
+      const unsigned hw_threads = std::thread::hardware_concurrency();
+      const size_t nt =
+          (num_cell_rows * cw >= 65536 && hw_threads > 1)
+              ? std::min<size_t>(hw_threads, 8)
+              : 1;
+      struct PartialCsc {
+        uint64_t thin = 0;
+        uint64_t neg_hf = 0;
+        uint64_t all_hf = 0;
+        uint64_t cells = 0;
+      };
+      std::vector<PartialCsc> partials(nt);
+      ScopedThreadPool pool(nt);
+      pool.Run([&](size_t tid, size_t nthreads) {
+        const size_t r0 = (num_cell_rows * tid) / nthreads;
+        const size_t r1 = (num_cell_rows * (tid + 1)) / nthreads;
+        if (r0 >= r1) return;
+        std::vector<int32_t> cb_i_cur(cw);
+        std::vector<int32_t> cb_i_next(cw);
+        std::vector<int32_t> cr_i_cur(cw);
+        std::vector<int32_t> cr_i_next(cw);
+        std::vector<int32_t> cb_i_min(cw);
+        std::vector<int32_t> sp_i_cur(cw);
+        std::vector<uint8_t> y_cnt_local(cw);
+        PartialCsc acc;
+        for (size_t ri = r0; ri < r1; ++ri) {
+          const size_t cy = ri * row_stride;
+          scan_u8_row(cy, cb_i_cur.data(), cr_i_cur.data(), cb_i_min.data(),
+                      sp_i_cur.data(), y_cnt_local.data());
+          const bool has_next = (cy + 1 < ch);
           if (has_next) {
-            int32_t dcb = cb_i_next[cx] - cb_i_cur[cx];
-            int32_t dcr = cr_i_next[cx] - cr_i_cur[cx];
-            if (dcb < 0) dcb = -dcb;
-            if (dcr < 0) dcr = -dcr;
-            if (dcb > cb_hf) cb_hf = dcb;
-            if (dcr > cr_hf) cr_hf = dcr;
+            scan_u8_row(cy + 1, cb_i_next.data(), cr_i_next.data(), nullptr,
+                        nullptr, nullptr);
           }
-          if (cb_hf > 3917) {
-            ++all_cb_hf_cells;
-          }
-          if (cb_hf > 6528 && cb_hf * 20 >= cr_hf * 17 &&
-              cb_i_min[cx] < -11750) {
-            ++neg_cb_hf_cells;
+          acc.cells += cw;
+          for (size_t cx = 0; cx < cw; ++cx) {
+            const uint8_t ycnt = y_cnt_local[cx];
+            if (ycnt > 0 && (ycnt < 4 || sp_i_cur[cx] > 2611)) {
+              ++acc.thin;
+            }
+            int32_t cb_hf = 0;
+            int32_t cr_hf = 0;
+            if (cx + 1 < cw) {
+              int32_t dcb = cb_i_cur[cx + 1] - cb_i_cur[cx];
+              int32_t dcr = cr_i_cur[cx + 1] - cr_i_cur[cx];
+              cb_hf = dcb < 0 ? -dcb : dcb;
+              cr_hf = dcr < 0 ? -dcr : dcr;
+            }
+            if (has_next) {
+              int32_t dcb = cb_i_next[cx] - cb_i_cur[cx];
+              int32_t dcr = cr_i_next[cx] - cr_i_cur[cx];
+              if (dcb < 0) dcb = -dcb;
+              if (dcr < 0) dcr = -dcr;
+              if (dcb > cb_hf) cb_hf = dcb;
+              if (dcr > cr_hf) cr_hf = dcr;
+            }
+            if (cb_hf > 3917) {
+              ++acc.all_hf;
+            }
+            if (cb_hf > 6528 && cb_hf * 20 >= cr_hf * 17 &&
+                cb_i_min[cx] < -11750) {
+              ++acc.neg_hf;
+            }
           }
         }
+        partials[tid] = acc;
+      });
+      for (const auto& p : partials) {
+        thin_yellow_cells += p.thin;
+        neg_cb_hf_cells += p.neg_hf;
+        all_cb_hf_cells += p.all_hf;
+        total_cells += p.cells;
       }
       continue;
     }
