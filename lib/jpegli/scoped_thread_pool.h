@@ -68,12 +68,13 @@ class SpinBarrier {
 };
 
 // Lightweight thread pool with short hybrid spin-then-sleep wakeup and
-// optional active-thread capping (so idle workers stay asleep when a pass
-// requests fewer threads than the pool size).
+// atomic (epoch, stop, active_threads) state packing so active counts can
+// change freely between consecutive RunN calls without torn reads.
 class ScopedThreadPool {
  public:
   explicit ScopedThreadPool(size_t num_threads)
-      : num_threads_(std::max<size_t>(1, num_threads)) {
+      : num_threads_(std::min<size_t>(std::max<size_t>(1, num_threads),
+                                      kActiveMask)) {
     if (num_threads_ > 1) {
       workers_.reserve(num_threads_ - 1);
       for (size_t tid = 1; tid < num_threads_; ++tid) {
@@ -84,9 +85,9 @@ class ScopedThreadPool {
 
   ~ScopedThreadPool() {
     if (!workers_.empty()) {
-      stop_.store(true, std::memory_order_release);
-      active_threads_.store(num_threads_, std::memory_order_release);
-      epoch_.fetch_add(1, std::memory_order_seq_cst);
+      const uint64_t next_epoch = ++host_epoch_;
+      state_.store((next_epoch << 16) | kStopBit | num_threads_,
+                   std::memory_order_seq_cst);
       {
         std::lock_guard<std::mutex> lock(mu_);
         cv_.notify_all();
@@ -109,16 +110,18 @@ class ScopedThreadPool {
 
   template <typename Fn>
   void RunN(size_t max_active, Fn&& fn) {
-    const size_t active = std::min(num_threads_, std::max<size_t>(1, max_active));
+    const size_t active =
+        std::min(num_threads_, std::max<size_t>(1, max_active));
     if (active <= 1) {
       fn(0, 1);
       return;
     }
     std::function<void(size_t, size_t)> task(std::forward<Fn>(fn));
     task_ = &task;
-    active_threads_.store(active, std::memory_order_relaxed);
     remaining_.store(active - 1, std::memory_order_release);
-    epoch_.fetch_add(1, std::memory_order_seq_cst);
+    const uint64_t next_epoch = ++host_epoch_;
+    state_.store((next_epoch << 16) | static_cast<uint64_t>(active),
+                 std::memory_order_seq_cst);
     if (sleeping_.load(std::memory_order_seq_cst) > 0) {
       std::lock_guard<std::mutex> lock(mu_);
       cv_.notify_all();
@@ -138,38 +141,48 @@ class ScopedThreadPool {
   }
 
  private:
+  static constexpr uint64_t kStopBit = 1ULL << 15;
+  static constexpr uint64_t kActiveMask = 0x7FFFULL;
+
   void WorkerLoop(size_t tid) {
     uint64_t seen_epoch = 0;
     for (;;) {
+      size_t cur_active = 0;
       bool woken = false;
       for (int spin = 0; spin < 128; ++spin) {
-        const uint64_t cur = epoch_.load(std::memory_order_acquire);
-        if (cur != seen_epoch) {
-          if (stop_.load(std::memory_order_acquire) ||
-              tid < active_threads_.load(std::memory_order_acquire)) {
+        const uint64_t s = state_.load(std::memory_order_acquire);
+        const uint64_t ep = s >> 16;
+        if (ep != seen_epoch) {
+          seen_epoch = ep;
+          if (s & kStopBit) return;
+          cur_active = static_cast<size_t>(s & kActiveMask);
+          if (tid < cur_active) {
             woken = true;
-            seen_epoch = cur;
             break;
           }
-          seen_epoch = cur;
         }
         CpuPause();
       }
       if (!woken) {
         std::unique_lock<std::mutex> lock(mu_);
         sleeping_.fetch_add(1, std::memory_order_seq_cst);
-        cv_.wait(lock, [this, tid, &seen_epoch]() {
-          const uint64_t cur = epoch_.load(std::memory_order_acquire);
-          if (cur == seen_epoch) return false;
-          seen_epoch = cur;
-          return stop_.load(std::memory_order_acquire) ||
-                 tid < active_threads_.load(std::memory_order_acquire);
+        bool should_stop = false;
+        cv_.wait(lock, [this, tid, &seen_epoch, &cur_active, &should_stop]() {
+          const uint64_t s = state_.load(std::memory_order_seq_cst);
+          const uint64_t ep = s >> 16;
+          if (ep == seen_epoch) return false;
+          seen_epoch = ep;
+          if (s & kStopBit) {
+            should_stop = true;
+            return true;
+          }
+          cur_active = static_cast<size_t>(s & kActiveMask);
+          return tid < cur_active;
         });
         sleeping_.fetch_sub(1, std::memory_order_relaxed);
+        if (should_stop) return;
       }
-      if (stop_.load(std::memory_order_acquire)) return;
-      const size_t active = active_threads_.load(std::memory_order_acquire);
-      (*task_)(tid, active);
+      (*task_)(tid, cur_active);
       if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         std::lock_guard<std::mutex> lock(mu_);
         done_cv_.notify_one();
@@ -178,15 +191,14 @@ class ScopedThreadPool {
   }
 
   size_t num_threads_;
+  uint64_t host_epoch_ = 0;
   std::mutex mu_;
   std::condition_variable cv_;
   std::condition_variable done_cv_;
   std::function<void(size_t, size_t)>* task_ = nullptr;
-  std::atomic<uint64_t> epoch_{0};
-  std::atomic<size_t> active_threads_{1};
+  std::atomic<uint64_t> state_{0};
   std::atomic<size_t> remaining_{0};
   std::atomic<size_t> sleeping_{0};
-  std::atomic<bool> stop_{false};
   std::vector<std::thread> workers_;
 };
 
