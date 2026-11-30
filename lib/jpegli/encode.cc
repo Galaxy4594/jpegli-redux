@@ -1478,10 +1478,7 @@ void jpegli_finish_compress(j_compress_ptr cinfo) {
 
   if (!bitstream_done) {
     jpegli::WriteFrameHeader(cinfo);
-    for (int i = 0; i < cinfo->num_scans; ++i) {
-      jpegli::WriteScanHeader(cinfo, i);
-      jpegli::WriteScanData(cinfo, i);
-    }
+    jpegli::WriteAllScans(cinfo);
   } else {
     if (!m->bw.healthy) {
       JPEGLI_ERROR("Unknown Huffman coded symbol");
