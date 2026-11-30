@@ -7,6 +7,7 @@
 #include "lib/jpegli/bitstream.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +20,7 @@
 #include "lib/jpegli/common_internal.h"
 #include "lib/jpegli/encode_internal.h"
 #include "lib/jpegli/error.h"
+#include "lib/jpegli/scoped_thread_pool.h"
 
 namespace jpegli {
 
@@ -320,7 +322,9 @@ JPEGLI_INLINE void EmitMarker(JpegBitWriter* bw, int marker) {
   bw->data[bw->pos++] = marker;
 }
 
-void WriteTokens(j_compress_ptr cinfo, int scan_index, JpegBitWriter* bw) {
+template <typename FlushFn>
+void WriteTokensImpl(j_compress_ptr cinfo, int scan_index, JpegBitWriter* bw,
+                     FlushFn&& flush) {
   jpeg_comp_master* m = cinfo->master;
   HuffmanCodeTable* coding_tables = &m->coding_tables[0];
   int next_restart_marker = 0;
@@ -358,24 +362,21 @@ void WriteTokens(j_compress_ptr cinfo, int scan_index, JpegBitWriter* bw) {
           const HuffmanCodeTable* code = &coding_tables[context_map[t.context]];
           WriteBits(bw, code->depth[t.symbol], code->code[t.symbol] | t.bits);
         }
-        if (!EmptyBitWriterBuffer(bw)) {
-          JPEGLI_ERROR(
-              "Output suspension is not supported in "
-              "finish_compress");
-        }
+        flush(bw);
       }
     }
     total_tokens += num_tokens;
   }
 }
 
-void WriteACRefinementTokens(j_compress_ptr cinfo, int scan_index,
-                             JpegBitWriter* bw) {
+template <typename FlushFn>
+void WriteACRefinementTokensImpl(j_compress_ptr cinfo, int scan_index,
+                                 JpegBitWriter* bw, FlushFn&& flush) {
   jpeg_comp_master* m = cinfo->master;
   const ScanTokenInfo& sti = m->scan_token_info[scan_index];
   const uint8_t context = m->ac_ctx_offset[scan_index];
   const HuffmanCodeTable* code = &m->coding_tables[m->context_map[context]];
-  size_t cycle_len = bw->len / 64;
+  size_t cycle_len = bw->len / 96;
   size_t next_cycle = cycle_len;
   size_t refbit_idx = 0;
   size_t eobrun_idx = 0;
@@ -413,16 +414,15 @@ void WriteACRefinementTokens(j_compress_ptr cinfo, int scan_index,
       rem -= chunk;
     }
     if (--next_cycle == 0) {
-      if (!EmptyBitWriterBuffer(bw)) {
-        JPEGLI_ERROR("Output suspension is not supported in finish_compress");
-      }
+      flush(bw);
       next_cycle = cycle_len;
     }
   }
 }
 
-void WriteDCRefinementBits(j_compress_ptr cinfo, int scan_index,
-                           JpegBitWriter* bw) {
+template <typename FlushFn>
+void WriteDCRefinementBitsImpl(j_compress_ptr cinfo, int scan_index,
+                               JpegBitWriter* bw, FlushFn&& flush) {
   jpeg_comp_master* m = cinfo->master;
   const ScanTokenInfo& sti = m->scan_token_info[scan_index];
   size_t restart_idx = 0;
@@ -441,14 +441,43 @@ void WriteDCRefinementBits(j_compress_ptr cinfo, int scan_index,
     }
     WriteBits(bw, 1, sti.refbits[refbit_idx++]);
     if (--next_cycle == 0) {
-      if (!EmptyBitWriterBuffer(bw)) {
-        JPEGLI_ERROR(
-            "Output suspension is not supported in "
-            "finish_compress");
-      }
+      flush(bw);
       next_cycle = cycle_len;
     }
   }
+}
+
+void EncodeScanToBuffer(j_compress_ptr cinfo, int scan_index,
+                        std::vector<uint8_t>* out, bool* healthy) {
+  static constexpr size_t kChunkSize = 65536;
+  std::vector<uint8_t> chunk(kChunkSize);
+  JpegBitWriter bw = {};
+  bw.cinfo = cinfo;
+  bw.data = chunk.data();
+  bw.len = kChunkSize - 256;
+  bw.pos = 0;
+  bw.output_pos = 0;
+  bw.put_buffer = 0;
+  bw.free_bits = 64;
+  bw.healthy = true;
+  out->clear();
+  auto flush = [&](JpegBitWriter* w) {
+    if (w->pos > 0) {
+      out->insert(out->end(), w->data, w->data + w->pos);
+      w->pos = 0;
+    }
+  };
+  const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
+  if (scan_info->Ah == 0) {
+    WriteTokensImpl(cinfo, scan_index, &bw, flush);
+  } else if (scan_info->Ss > 0) {
+    WriteACRefinementTokensImpl(cinfo, scan_index, &bw, flush);
+  } else {
+    WriteDCRefinementBitsImpl(cinfo, scan_index, &bw, flush);
+  }
+  JumpToByteBoundary(&bw);
+  flush(&bw);
+  *healthy = bw.healthy;
 }
 
 }  // namespace
@@ -456,12 +485,18 @@ void WriteDCRefinementBits(j_compress_ptr cinfo, int scan_index,
 void WriteScanData(j_compress_ptr cinfo, int scan_index) {
   const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
   JpegBitWriter* bw = &cinfo->master->bw;
+  auto flush = [](JpegBitWriter* w) {
+    if (!EmptyBitWriterBuffer(w)) {
+      j_compress_ptr cinfo = w->cinfo;
+      JPEGLI_ERROR("Output suspension is not supported in finish_compress");
+    }
+  };
   if (scan_info->Ah == 0) {
-    WriteTokens(cinfo, scan_index, bw);
+    WriteTokensImpl(cinfo, scan_index, bw, flush);
   } else if (scan_info->Ss > 0) {
-    WriteACRefinementTokens(cinfo, scan_index, bw);
+    WriteACRefinementTokensImpl(cinfo, scan_index, bw, flush);
   } else {
-    WriteDCRefinementBits(cinfo, scan_index, bw);
+    WriteDCRefinementBitsImpl(cinfo, scan_index, bw, flush);
   }
   if (!bw->healthy) {
     JPEGLI_ERROR("Unknown Huffman coded symbol found in scan %d", scan_index);
@@ -469,6 +504,56 @@ void WriteScanData(j_compress_ptr cinfo, int scan_index) {
   JumpToByteBoundary(bw);
   if (!EmptyBitWriterBuffer(bw)) {
     JPEGLI_ERROR("Output suspension is not supported in finish_compress");
+  }
+}
+
+void WriteAllScans(j_compress_ptr cinfo) {
+  jpeg_comp_master* m = cinfo->master;
+  size_t total_blocks = 0;
+  for (int c = 0; c < cinfo->num_components; ++c) {
+    total_blocks +=
+        static_cast<size_t>(cinfo->comp_info[c].height_in_blocks) *
+        cinfo->comp_info[c].width_in_blocks;
+  }
+  if (cinfo->num_scans > 1 && total_blocks >= 4096) {
+    ScopedThreadPool* pool_ptr = GetOrCreateEncodeThreadPool(cinfo, 12);
+    if (pool_ptr && pool_ptr->NumThreads() > 1) {
+      const int nscans = cinfo->num_scans;
+      std::vector<std::vector<uint8_t>> scan_bufs(nscans);
+      std::vector<uint8_t> scan_healthy(nscans, 1);
+      std::vector<int> order(nscans);
+      for (int i = 0; i < nscans; ++i) order[i] = i;
+      std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return m->scan_token_info[a].num_tokens >
+               m->scan_token_info[b].num_tokens;
+      });
+      std::atomic<size_t> next_idx(0);
+      pool_ptr->RunN(
+          std::min<size_t>(pool_ptr->NumThreads(), static_cast<size_t>(nscans)),
+          [&](size_t /*tid*/, size_t /*nt*/) {
+            for (;;) {
+              size_t k = next_idx.fetch_add(1, std::memory_order_relaxed);
+              if (k >= static_cast<size_t>(nscans)) break;
+              int i = order[k];
+              bool ok = true;
+              EncodeScanToBuffer(cinfo, i, &scan_bufs[i], &ok);
+              scan_healthy[i] = ok ? 1 : 0;
+            }
+          });
+      for (int i = 0; i < nscans; ++i) {
+        if (!scan_healthy[i]) {
+          JPEGLI_ERROR("Unknown Huffman coded symbol found in scan %d", i);
+        }
+        WriteScanHeader(cinfo, i);
+        WriteOutput(cinfo, scan_bufs[i]);
+        std::vector<uint8_t>().swap(scan_bufs[i]);
+      }
+      return;
+    }
+  }
+  for (int i = 0; i < cinfo->num_scans; ++i) {
+    WriteScanHeader(cinfo, i);
+    WriteScanData(cinfo, i);
   }
 }
 

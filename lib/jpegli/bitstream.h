@@ -43,6 +43,7 @@ void WriteBlock(const int32_t* JPEGLI_RESTRICT symbols,
                 const HuffmanCodeTable* JPEGLI_RESTRICT ac_code,
                 JpegBitWriter* JPEGLI_RESTRICT bw);
 void WriteScanData(j_compress_ptr cinfo, int scan_index);
+void WriteAllScans(j_compress_ptr cinfo);
 
 }  // namespace jpegli
 
