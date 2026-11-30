@@ -67,6 +67,7 @@ void InitializeImage(j_decompress_ptr cinfo) {
   m->found_eoi_ = false;
   m->icc_index_ = 0;
   m->icc_total_ = 0;
+  m->icc_invalid_ = false;
   m->icc_profile_.clear();
   m->marker_list_end_ = nullptr;
   memset(m->dc_huff_lut_, 0, sizeof(m->dc_huff_lut_));
@@ -685,7 +686,8 @@ boolean jpegli_read_icc_profile(j_decompress_ptr cinfo, JOCTET** icc_data_ptr,
     JPEGLI_ERROR("jpegli_read_icc_profile: invalid output buffer");
   }
   jpeg_decomp_master* m = cinfo->master;
-  if (m->icc_profile_.empty()) {
+  if (m->icc_invalid_ || m->icc_profile_.empty() ||
+      m->icc_index_ != m->icc_total_) {
     *icc_data_ptr = nullptr;
     *icc_data_len = 0;
     return FALSE;

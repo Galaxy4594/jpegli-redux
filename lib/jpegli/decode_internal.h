@@ -69,6 +69,7 @@ struct jpeg_decomp_master {
 
   size_t icc_index_;
   size_t icc_total_;
+  bool icc_invalid_;
   std::vector<uint8_t> icc_profile_;
   jpegli::HuffmanTableEntry dc_huff_lut_[jpegli::kAllHuffLutSize];
   jpegli::HuffmanTableEntry ac_huff_lut_[jpegli::kAllHuffLutSize];
