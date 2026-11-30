@@ -582,15 +582,13 @@ JPEGLI_INLINE uint8_t ComputeTextBlockFlags(const float* JPEGLI_RESTRICT pixels,
 }
 
 template <typename T>
-void ComputeCoefficientBlock(const float* JPEGLI_RESTRICT pixels, size_t stride,
-                             const float* JPEGLI_RESTRICT qmc,
-                             int16_t last_dc_coeff, float aq_strength,
-                             const float* zero_bias_offset,
-                             const float* zero_bias_mul,
-                             bool energy_based_rdoq,
-                             bool wasserstein_quant,
-                             float* JPEGLI_RESTRICT tmp, T* block,
-                             const float* clip_qmc = nullptr) {
+JPEGLI_INLINE void ComputeCoefficientBlockNoDC(
+    const float* JPEGLI_RESTRICT pixels, size_t stride,
+    const float* JPEGLI_RESTRICT qmc, float aq_strength,
+    const float* zero_bias_offset, const float* zero_bias_mul,
+    bool energy_based_rdoq, bool wasserstein_quant,
+    float* JPEGLI_RESTRICT tmp, T* block, float* out_dc,
+    float* out_dc_threshold, const float* clip_qmc = nullptr) {
   float* JPEGLI_RESTRICT dct = tmp;
   float* JPEGLI_RESTRICT scratch_space = tmp + DCTSIZE2;
   if (clip_qmc != nullptr ||
@@ -604,12 +602,31 @@ void ComputeCoefficientBlock(const float* JPEGLI_RESTRICT pixels, size_t stride,
                 energy_based_rdoq, wasserstein_quant, block);
   // Center DC values around zero.
   static constexpr float kDCBias = 128.0f;
-  const float dc = (dct[0] - kDCBias) * qmc[0];
+  *out_dc = (dct[0] - kDCBias) * qmc[0];
   float dc_threshold = zero_bias_offset[0] + aq_strength * zero_bias_mul[0];
   if (wasserstein_quant && zero_bias_offset[63] > 0.585f && dct[0] < 64.0f) {
     float darkness = (64.0f - std::max(0.0f, dct[0])) / 64.0f;
     dc_threshold *= (1.0f - 0.25f * darkness);
   }
+  *out_dc_threshold = dc_threshold;
+}
+
+template <typename T>
+void ComputeCoefficientBlock(const float* JPEGLI_RESTRICT pixels, size_t stride,
+                             const float* JPEGLI_RESTRICT qmc,
+                             int16_t last_dc_coeff, float aq_strength,
+                             const float* zero_bias_offset,
+                             const float* zero_bias_mul,
+                             bool energy_based_rdoq,
+                             bool wasserstein_quant,
+                             float* JPEGLI_RESTRICT tmp, T* block,
+                             const float* clip_qmc = nullptr) {
+  float dc = 0.0f;
+  float dc_threshold = 0.0f;
+  ComputeCoefficientBlockNoDC(pixels, stride, qmc, aq_strength,
+                              zero_bias_offset, zero_bias_mul,
+                              energy_based_rdoq, wasserstein_quant, tmp, block,
+                              &dc, &dc_threshold, clip_qmc);
   if (std::abs(dc - last_dc_coeff) < dc_threshold) {
     block[0] = last_dc_coeff;
   } else {
