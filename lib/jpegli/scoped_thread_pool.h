@@ -8,6 +8,7 @@
 #define LIB_JPEGLI_SCOPED_THREAD_POOL_H_
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -17,10 +18,58 @@
 #include <utility>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+    defined(_M_IX86)
+#include <immintrin.h>
+#endif
+
 namespace jpegli {
 
-// Lightweight scoped thread pool that reuses a fixed set of worker threads
-// across multiple parallel sections and joins cleanly on destruction.
+inline void CpuPause() {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+    defined(_M_IX86)
+  _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  __asm__ __volatile__("yield" ::: "memory");
+#else
+  std::this_thread::yield();
+#endif
+}
+
+// Sense-reversing atomic barrier for low-latency multi-phase loops.
+class SpinBarrier {
+ public:
+  explicit SpinBarrier(size_t count)
+      : count_(count), waiting_(count), sense_(0) {}
+
+  void ArriveAndWait(size_t& local_sense) {
+    if (count_ <= 1) return;
+    local_sense ^= 1;
+    if (waiting_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      waiting_.store(count_, std::memory_order_relaxed);
+      sense_.store(local_sense, std::memory_order_release);
+    } else {
+      int spins = 0;
+      while (sense_.load(std::memory_order_acquire) != local_sense) {
+        if (++spins > 256) {
+          std::this_thread::yield();
+          spins = 0;
+        } else {
+          CpuPause();
+        }
+      }
+    }
+  }
+
+ private:
+  size_t count_;
+  std::atomic<size_t> waiting_;
+  std::atomic<size_t> sense_;
+};
+
+// Lightweight thread pool with short hybrid spin-then-sleep wakeup and
+// optional active-thread capping (so idle workers stay asleep when a pass
+// requests fewer threads than the pool size).
 class ScopedThreadPool {
  public:
   explicit ScopedThreadPool(size_t num_threads)
@@ -35,12 +84,13 @@ class ScopedThreadPool {
 
   ~ScopedThreadPool() {
     if (!workers_.empty()) {
+      stop_.store(true, std::memory_order_release);
+      active_threads_.store(num_threads_, std::memory_order_release);
+      epoch_.fetch_add(1, std::memory_order_seq_cst);
       {
         std::lock_guard<std::mutex> lock(mu_);
-        stop_ = true;
-        ++epoch_;
+        cv_.notify_all();
       }
-      cv_.notify_all();
       for (auto& w : workers_) {
         w.join();
       }
@@ -54,21 +104,36 @@ class ScopedThreadPool {
 
   template <typename Fn>
   void Run(Fn&& fn) {
-    if (num_threads_ <= 1) {
+    RunN(num_threads_, std::forward<Fn>(fn));
+  }
+
+  template <typename Fn>
+  void RunN(size_t max_active, Fn&& fn) {
+    const size_t active = std::min(num_threads_, std::max<size_t>(1, max_active));
+    if (active <= 1) {
       fn(0, 1);
       return;
     }
     std::function<void(size_t, size_t)> task(std::forward<Fn>(fn));
-    {
+    task_ = &task;
+    active_threads_.store(active, std::memory_order_relaxed);
+    remaining_.store(active - 1, std::memory_order_release);
+    epoch_.fetch_add(1, std::memory_order_seq_cst);
+    if (sleeping_.load(std::memory_order_seq_cst) > 0) {
       std::lock_guard<std::mutex> lock(mu_);
-      task_ = &task;
-      remaining_ = num_threads_ - 1;
-      ++epoch_;
+      cv_.notify_all();
     }
-    cv_.notify_all();
-    task(0, num_threads_);
-    std::unique_lock<std::mutex> lock(mu_);
-    done_cv_.wait(lock, [this]() { return remaining_ == 0; });
+    task(0, active);
+    for (int spin = 0; spin < 256; ++spin) {
+      if (remaining_.load(std::memory_order_acquire) == 0) break;
+      CpuPause();
+    }
+    if (remaining_.load(std::memory_order_acquire) != 0) {
+      std::unique_lock<std::mutex> lock(mu_);
+      done_cv_.wait(lock, [this]() {
+        return remaining_.load(std::memory_order_acquire) == 0;
+      });
+    }
     task_ = nullptr;
   }
 
@@ -76,21 +141,37 @@ class ScopedThreadPool {
   void WorkerLoop(size_t tid) {
     uint64_t seen_epoch = 0;
     for (;;) {
-      std::function<void(size_t, size_t)>* cur_task = nullptr;
-      {
+      bool woken = false;
+      for (int spin = 0; spin < 128; ++spin) {
+        const uint64_t cur = epoch_.load(std::memory_order_acquire);
+        if (cur != seen_epoch) {
+          if (stop_.load(std::memory_order_acquire) ||
+              tid < active_threads_.load(std::memory_order_acquire)) {
+            woken = true;
+            seen_epoch = cur;
+            break;
+          }
+          seen_epoch = cur;
+        }
+        CpuPause();
+      }
+      if (!woken) {
         std::unique_lock<std::mutex> lock(mu_);
-        cv_.wait(lock, [this, seen_epoch]() { return epoch_ != seen_epoch; });
-        seen_epoch = epoch_;
-        if (stop_) return;
-        cur_task = task_;
+        sleeping_.fetch_add(1, std::memory_order_seq_cst);
+        cv_.wait(lock, [this, tid, &seen_epoch]() {
+          const uint64_t cur = epoch_.load(std::memory_order_acquire);
+          if (cur == seen_epoch) return false;
+          seen_epoch = cur;
+          return stop_.load(std::memory_order_acquire) ||
+                 tid < active_threads_.load(std::memory_order_acquire);
+        });
+        sleeping_.fetch_sub(1, std::memory_order_relaxed);
       }
-      (*cur_task)(tid, num_threads_);
-      bool last = false;
-      {
+      if (stop_.load(std::memory_order_acquire)) return;
+      const size_t active = active_threads_.load(std::memory_order_acquire);
+      (*task_)(tid, active);
+      if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         std::lock_guard<std::mutex> lock(mu_);
-        last = (--remaining_ == 0);
-      }
-      if (last) {
         done_cv_.notify_one();
       }
     }
@@ -101,9 +182,11 @@ class ScopedThreadPool {
   std::condition_variable cv_;
   std::condition_variable done_cv_;
   std::function<void(size_t, size_t)>* task_ = nullptr;
-  uint64_t epoch_ = 0;
-  size_t remaining_ = 0;
-  bool stop_ = false;
+  std::atomic<uint64_t> epoch_{0};
+  std::atomic<size_t> active_threads_{1};
+  std::atomic<size_t> remaining_{0};
+  std::atomic<size_t> sleeping_{0};
+  std::atomic<bool> stop_{false};
   std::vector<std::thread> workers_;
 };
 

@@ -1397,12 +1397,17 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
         static_cast<size_t>(cinfo->comp_info[c].height_in_blocks) *
         cinfo->comp_info[c].width_in_blocks;
   }
-  const unsigned hw_threads = std::thread::hardware_concurrency();
-  const size_t num_threads =
-      (total_all_blocks >= 4096 && hw_threads > 1)
-          ? std::min<size_t>(hw_threads, 12)
-          : 1;
-  ScopedThreadPool pool(num_threads);
+  const bool use_mt = (total_all_blocks >= 4096);
+  ScopedThreadPool* pool_ptr =
+      use_mt ? GetOrCreateEncodeThreadPool(cinfo, 12) : nullptr;
+  const size_t num_threads = pool_ptr ? pool_ptr->NumThreads() : 1;
+  auto run_parallel = [&](auto&& fn) {
+    if (pool_ptr && num_threads > 1) {
+      pool_ptr->Run(std::forward<decltype(fn)>(fn));
+    } else {
+      fn(0, 1);
+    }
+  };
 
   // Pass 1: Build real AC Huffman bit prices per AC Huffman table slot from
   // plain-rounded coefficients (heap-allocated to keep stack frame small).
@@ -1428,7 +1433,7 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
     }
   } else {
     std::vector<uint32_t> tl_freq(num_threads * NUM_HUFF_TBLS * 257, 0);
-    pool.Run([&](size_t tid, size_t nt) {
+    run_parallel([&](size_t tid, size_t nt) {
       uint32_t* my_buf = &tl_freq[tid * NUM_HUFF_TBLS * 257];
       for (int c = 0; c < cinfo->num_components; ++c) {
         const jpeg_component_info* comp = &cinfo->comp_info[c];
@@ -1546,7 +1551,7 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
       static constexpr float kInvQ4Scale = 1.0f / 128.0f;
       static constexpr float kMinContentVariance = 1.0f;
 
-      pool.Run([&](size_t tid, size_t nt) {
+      run_parallel([&](size_t tid, size_t nt) {
         const auto v_inv_q4 = Set(df, kInvQ4Scale);
         const JDIMENSION y0 = static_cast<JDIMENSION>(
             (static_cast<uint64_t>(h_blk_c) * tid) / nt);
@@ -1595,7 +1600,7 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
       });
       if (w_blk_c >= 2 && h_blk_c >= 2) {
         std::vector<float> smoothed(num_blocks);
-        pool.Run([&](size_t tid, size_t nt) {
+        run_parallel([&](size_t tid, size_t nt) {
           const size_t y0 = (h_blk_c * tid) / nt;
           const size_t y1 = (h_blk_c * (tid + 1)) / nt;
           for (size_t by = y0; by < y1; ++by) {
@@ -1883,7 +1888,7 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
       // Embarrassingly parallel across rows with dynamic chunking for load
       // balancing across sparse/dense regions (bit-identical).
       std::atomic<JDIMENSION> next_row(0);
-      pool.Run([&](size_t /*tid*/, size_t /*nt*/) {
+      run_parallel([&](size_t /*tid*/, size_t /*nt*/) {
         static constexpr JDIMENSION kChunk = 8;
         float dummy_col_r[8] = {};
         float dummy_col_o[8] = {};
@@ -1942,7 +1947,7 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
         band_strip_done[b].store(0, std::memory_order_relaxed);
       }
 
-      pool.Run([&](size_t tid, size_t /*nt*/) {
+      run_parallel([&](size_t tid, size_t /*nt*/) {
         if (tid >= bands) return;
         const size_t b = tid;
         const JDIMENSION y0 =
