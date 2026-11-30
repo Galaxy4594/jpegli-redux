@@ -304,11 +304,17 @@ int CJpegliMain(int argc, const char* argv[]) {
         if (img.color.format.num_channels < 3 || args.settings.xyb || args.settings.rgb) continue;
         size_t stride_y = std::max<size_t>(1, img.color.ysize / 128);
         size_t stride_x = std::max<size_t>(1, img.color.xsize / 128);
+        const float u16_scale =
+            (img.color.format.data_type == JPEGLI_TYPE_UINT16 &&
+             ppf.info.bits_per_sample >= 9 && ppf.info.bits_per_sample < 16)
+                ? (65535.0f /
+                   static_cast<float>((1u << ppf.info.bits_per_sample) - 1u))
+                : 1.0f;
         for (size_t y = 0; y < img.color.ysize; y += stride_y) {
           for (size_t x = 0; x < img.color.xsize; x += stride_x) {
-            float r = img.color.GetPixelValue(y, x, 0);
-            float g = img.color.GetPixelValue(y, x, 1);
-            float b = img.color.GetPixelValue(y, x, 2);
+            float r = std::min(1.0f, img.color.GetPixelValue(y, x, 0) * u16_scale);
+            float g = std::min(1.0f, img.color.GetPixelValue(y, x, 1) * u16_scale);
+            float b = std::min(1.0f, img.color.GetPixelValue(y, x, 2) * u16_scale);
             if (r > g && g > b && r < 0.8f && r > 0.2f && (r - g) > 0.05f) {
               warm_pixels += 1.0f;
             }
