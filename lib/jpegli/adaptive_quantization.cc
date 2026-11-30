@@ -17,6 +17,7 @@
 #include "lib/jpegli/common.h"
 #include "lib/jpegli/common_internal.h"
 #include "lib/jpegli/quant.h"
+#include "lib/jpegli/scoped_thread_pool.h"
 
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "lib/jpegli/adaptive_quantization.cc"
@@ -327,6 +328,43 @@ V HfModulation(const D d, const size_t x, const size_t y,
   return MulAdd(sum, sumcoeff, out_val);
 }
 
+void PerBlockModulationsRange(const float y_quant_01, const float aq_scale,
+                              const RowBuffer<float>& input, const size_t yb0,
+                              const size_t yblen, const size_t bx0,
+                              const size_t bx1, RowBuffer<float>* aq_map) {
+  static const float kAcQuant = 0.841f;
+  float base_level = 0.48f * kAcQuant;
+  float kDampenRampStart = 9.0f;
+  float kDampenRampEnd = 65.0f;
+  float dampen = 1.0f;
+  if (y_quant_01 >= kDampenRampStart) {
+    dampen = 1.0f - ((y_quant_01 - kDampenRampStart) /
+                     (kDampenRampEnd - kDampenRampStart));
+    if (dampen < 0) {
+      dampen = 0;
+    }
+  }
+  const float mul = kAcQuant * dampen;
+  const float add = (1.0f - dampen) * base_level;
+  for (size_t iy = 0; iy < yblen; iy++) {
+    const size_t yb = yb0 + iy;
+    const size_t y = yb * 8;
+    float* const JPEGLI_RESTRICT row_out = aq_map->Row(yb);
+    const HWY_CAPPED(float, 8) df;
+    for (size_t ix = bx0; ix < bx1; ix++) {
+      size_t x = ix * 8;
+      auto out_val = Set(df, row_out[ix]);
+      out_val = ComputeMask(df, out_val);
+      out_val = HfModulation(df, x, y, input, out_val);
+      out_val = GammaModulation(df, x, y, input, out_val);
+      // We want multiplicative quantization field, so everything
+      // until this point has been modulating the exponent.
+      float v = FastPow2f(GetLane(out_val) * 1.442695041f) * mul + add;
+      row_out[ix] = std::max(0.0f, (0.6f / v) - 1.0f) * aq_scale;
+    }
+  }
+}
+
 void PerBlockModulations(const float y_quant_01, const RowBuffer<float>& input,
                          const size_t yb0, const size_t yblen,
                          RowBuffer<float>* aq_map) {
@@ -394,6 +432,159 @@ void UpdateMin4(const V v, V& min0, V& min1, V& min2, V& min3) {
   min1 = Min(min1, tmp0);
   min2 = Min(min2, tmp1);
   min3 = Min(min3, tmp2);
+}
+
+// Parallel range variant of FuzzyErosion over block columns [bx0, bx1).
+// Requires bx0 * 2 to be aligned to Lanes(HWY_FULL(float)) (and bx1 * 2 aligned
+// or equal to pre_erosion.xsize()).
+void FuzzyErosionRange(const RowBuffer<float>& pre_erosion, const size_t yb0,
+                       const size_t yblen, const size_t bx0, const size_t bx1,
+                       RowBuffer<float>* tmp, RowBuffer<float>* aq_map) {
+  const int x0 = static_cast<int>(bx0 * 2);
+  const int x1 = static_cast<int>(bx1 * 2);
+  HWY_FULL(float) d;
+  const auto mul0 = Set(d, 0.125f);
+  const auto mul1 = Set(d, 0.075f);
+  const auto mul2 = Set(d, 0.06f);
+  const auto mul3 = Set(d, 0.05f);
+  for (size_t iy = 0; iy < 2 * yblen; ++iy) {
+    size_t y = 2 * yb0 + iy;
+    const float* JPEGLI_RESTRICT rowt = pre_erosion.Row(y - 1);
+    const float* JPEGLI_RESTRICT rowm = pre_erosion.Row(y);
+    const float* JPEGLI_RESTRICT rowb = pre_erosion.Row(y + 1);
+    float* row_out = tmp->Row(y);
+    for (int x = x0; x < x1; x += Lanes(d)) {
+      int xm1 = x - 1;
+      int xp1 = x + 1;
+      auto min0 = LoadU(d, rowm + x);
+      auto min1 = LoadU(d, rowm + xm1);
+      auto min2 = LoadU(d, rowm + xp1);
+      auto min3 = LoadU(d, rowt + xm1);
+      Sort4(min0, min1, min2, min3);
+      UpdateMin4(LoadU(d, rowt + x), min0, min1, min2, min3);
+      UpdateMin4(LoadU(d, rowt + xp1), min0, min1, min2, min3);
+      UpdateMin4(LoadU(d, rowb + xm1), min0, min1, min2, min3);
+      UpdateMin4(LoadU(d, rowb + x), min0, min1, min2, min3);
+      UpdateMin4(LoadU(d, rowb + xp1), min0, min1, min2, min3);
+      const auto v = Add(Add(Mul(mul0, min0), Mul(mul1, min1)),
+                         Add(Mul(mul2, min2), Mul(mul3, min3)));
+      Store(v, d, row_out + x);
+    }
+    if (iy % 2 == 1) {
+      const float* JPEGLI_RESTRICT row_out0 = tmp->Row(y - 1);
+      float* JPEGLI_RESTRICT aq_out = aq_map->Row(yb0 + iy / 2);
+      for (size_t bx = bx0, x = bx0 * 2; bx < bx1; ++bx, x += 2) {
+        aq_out[bx] =
+            (row_out[x] + row_out[x + 1] + row_out0[x] + row_out0[x + 1]);
+      }
+    }
+  }
+}
+
+void ComputePreErosionRange(const RowBuffer<float>& input, const size_t x0,
+                            const size_t x1, const size_t y0, const size_t ylen,
+                            float* diff_buffer, RowBuffer<float>* pre_erosion) {
+  const size_t x0_out = x0 / 4;
+  const size_t x1_out = x1 / 4;
+  const size_t y0_out = y0 / 4;
+  static const float match_gamma_offset = 0.019 / kInputScaling;
+  const HWY_CAPPED(float, 8) df;
+  static const float limit = 0.2f;
+  for (size_t iy = 0; iy < ylen; ++iy) {
+    size_t y = y0 + iy;
+    const float* row_in = input.Row(y);
+    const float* row_in1 = input.Row(y + 1);
+    const float* row_in2 = input.Row(y - 1);
+    float* JPEGLI_RESTRICT row_out = diff_buffer;
+    const auto match_gamma_offset_v = Set(df, match_gamma_offset);
+    const auto quarter = Set(df, 0.25f);
+    for (size_t x = x0; x < x1; x += Lanes(df)) {
+      const auto in = LoadU(df, row_in + x);
+      const auto in_r = LoadU(df, row_in + x + 1);
+      const auto in_l = LoadU(df, row_in + x - 1);
+      const auto in_t = LoadU(df, row_in2 + x);
+      const auto in_b = LoadU(df, row_in1 + x);
+      const auto base = Mul(quarter, Add(Add(in_r, in_l), Add(in_t, in_b)));
+      const auto gammacv =
+          RatioOfDerivativesOfCubicRootToSimpleGamma</*invert=*/false>(
+              df, Add(in, match_gamma_offset_v));
+      auto diff = Mul(gammacv, Sub(in, base));
+      diff = Mul(diff, diff);
+      diff = Min(diff, Set(df, limit));
+      diff = MaskingSqrt(df, diff);
+      if ((iy & 3) != 0) {
+        diff = Add(diff, LoadU(df, row_out + x));
+      }
+      StoreU(diff, df, row_out + x);
+    }
+    if (iy % 4 == 3) {
+      size_t y_out = y0_out + iy / 4;
+      float* row_d_out = pre_erosion->Row(y_out);
+      for (size_t x = x0_out; x < x1_out; x++) {
+        row_d_out[x] = (row_out[x * 4] + row_out[x * 4 + 1] +
+                        row_out[x * 4 + 2] + row_out[x * 4 + 3]) *
+                       0.25f;
+      }
+    }
+  }
+}
+
+void ComputeAdaptiveQuantFieldParallelImpl(j_compress_ptr cinfo, int y_channel,
+                                           size_t xsize_blocks, size_t yb0,
+                                           size_t yblen, size_t y0, size_t ylen,
+                                           int y_quant_01, float aq_scale,
+                                           int border,
+                                           ScopedThreadPool* pool_ptr,
+                                           size_t active_threads) {
+  jpeg_comp_master* m = cinfo->master;
+  const RowBuffer<float>& input = m->input_buffer[y_channel];
+  const size_t xsize = xsize_blocks * DCTSIZE;
+  const size_t xsize_out = xsize / 4;
+  const size_t y0_out = y0 / 4;
+  // Align block boundaries to max(Lanes(HWY_FULL(float))/2, 4) so both
+  // ComputePreErosionRange (8*bx) and FuzzyErosionRange (2*bx) are vector-aligned.
+  const size_t full_lanes = Lanes(HWY_FULL(float)());
+  const size_t blk_align = std::max<size_t>(4, full_lanes / 2);
+  const size_t num_chunks = (xsize_blocks + blk_align - 1) / blk_align;
+  const size_t nt = std::min(active_threads, std::max<size_t>(1, num_chunks));
+
+  SpinBarrier barrier(nt);
+  pool_ptr->RunN(nt, [&](size_t tid, size_t nthreads) {
+    size_t sense = 0;
+    const size_t c0 = (num_chunks * tid) / nthreads;
+    const size_t c1 = (num_chunks * (tid + 1)) / nthreads;
+    const size_t bx0 = std::min(c0 * blk_align, xsize_blocks);
+    const size_t bx1 = std::min(c1 * blk_align, xsize_blocks);
+    const size_t x0 = bx0 * DCTSIZE;
+    const size_t x1 = bx1 * DCTSIZE;
+
+    if (x0 < x1) {
+      ComputePreErosionRange(input, x0, x1, y0, ylen, m->diff_buffer,
+                             &m->pre_erosion);
+    }
+    barrier.ArriveAndWait(sense);
+
+    if (tid == 0) {
+      for (size_t iy = 3; iy < ylen; iy += 4) {
+        m->pre_erosion.PadRow(y0_out + iy / 4, xsize_out, border);
+      }
+      if (y0 == 0) {
+        m->pre_erosion.CopyRow(-1, 0, border);
+      }
+      if (m->next_iMCU_row + 1 == cinfo->total_iMCU_rows) {
+        size_t last_row = m->ysize_blocks * 2 - 1;
+        m->pre_erosion.CopyRow(last_row + 1, last_row, border);
+      }
+    }
+    barrier.ArriveAndWait(sense);
+
+    if (bx0 < bx1) {
+      FuzzyErosionRange(m->pre_erosion, yb0, yblen, bx0, bx1,
+                        &m->fuzzy_erosion_tmp, &m->quant_field);
+      PerBlockModulationsRange(y_quant_01, aq_scale, input, yb0, yblen, bx0,
+                               bx1, &m->quant_field);
+    }
+  });
 }
 
 // Computes a linear combination of the 4 lowest values of the 3x3 neighborhood
@@ -512,6 +703,7 @@ namespace jpegli {
 HWY_EXPORT(ComputePreErosion);
 HWY_EXPORT(FuzzyErosion);
 HWY_EXPORT(PerBlockModulations);
+HWY_EXPORT(ComputeAdaptiveQuantFieldParallelImpl);
 
 namespace {
 
@@ -564,23 +756,35 @@ void ComputeAdaptiveQuantField(j_compress_ptr cinfo) {
   if (m->next_iMCU_row + 1 == cinfo->total_iMCU_rows) {
     ylen -= 4;
   }
-  HWY_DYNAMIC_DISPATCH(ComputePreErosion)
-  (input, xsize, y0, ylen, kPreErosionBorder, m->diff_buffer, &m->pre_erosion);
-  if (y0 == 0) {
-    m->pre_erosion.CopyRow(-1, 0, kPreErosionBorder);
-  }
-  if (m->next_iMCU_row + 1 == cinfo->total_iMCU_rows) {
-    size_t last_row = m->ysize_blocks * 2 - 1;
-    m->pre_erosion.CopyRow(last_row + 1, last_row, kPreErosionBorder);
-  }
-  HWY_DYNAMIC_DISPATCH(FuzzyErosion)
-  (m->pre_erosion, yb0, yblen, &m->fuzzy_erosion_tmp, &m->quant_field);
-  HWY_DYNAMIC_DISPATCH(PerBlockModulations)
-  (y_quant_01, input, yb0, yblen, &m->quant_field);
-  for (int y = 0; y < cinfo->max_v_samp_factor; ++y) {
-    float* row = m->quant_field.Row(yb0 + y);
-    for (size_t x = 0; x < xsize_blocks; ++x) {
-      row[x] = std::max(0.0f, (0.6f / row[x]) - 1.0f) * aq_scale;
+  ScopedThreadPool* pool_ptr =
+      (xsize >= 1024) ? GetOrCreateEncodeThreadPool(cinfo, 12) : nullptr;
+  const size_t active_threads =
+      (pool_ptr && pool_ptr->NumThreads() > 1)
+          ? std::min<size_t>(pool_ptr->NumThreads(), 6)
+          : 1;
+  if (active_threads > 1) {
+    HWY_DYNAMIC_DISPATCH(ComputeAdaptiveQuantFieldParallelImpl)
+    (cinfo, y_channel, xsize_blocks, yb0, yblen, y0, ylen, y_quant_01, aq_scale,
+     kPreErosionBorder, pool_ptr, active_threads);
+  } else {
+    HWY_DYNAMIC_DISPATCH(ComputePreErosion)
+    (input, xsize, y0, ylen, kPreErosionBorder, m->diff_buffer, &m->pre_erosion);
+    if (y0 == 0) {
+      m->pre_erosion.CopyRow(-1, 0, kPreErosionBorder);
+    }
+    if (m->next_iMCU_row + 1 == cinfo->total_iMCU_rows) {
+      size_t last_row = m->ysize_blocks * 2 - 1;
+      m->pre_erosion.CopyRow(last_row + 1, last_row, kPreErosionBorder);
+    }
+    HWY_DYNAMIC_DISPATCH(FuzzyErosion)
+    (m->pre_erosion, yb0, yblen, &m->fuzzy_erosion_tmp, &m->quant_field);
+    HWY_DYNAMIC_DISPATCH(PerBlockModulations)
+    (y_quant_01, input, yb0, yblen, &m->quant_field);
+    for (int y = 0; y < cinfo->max_v_samp_factor; ++y) {
+      float* row = m->quant_field.Row(yb0 + y);
+      for (size_t x = 0; x < xsize_blocks; ++x) {
+        row[x] = std::max(0.0f, (0.6f / row[x]) - 1.0f) * aq_scale;
+      }
     }
   }
 
