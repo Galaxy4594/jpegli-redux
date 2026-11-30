@@ -490,6 +490,209 @@ void CostFirstACScansSinglePassSIMD(const std::vector<PreparedACBlock>& blocks,
   }
 }
 
+void TokenizeACProgressiveScanToVecSIMD(j_compress_ptr cinfo, int scan_index,
+                                        int context, ScanTokenInfo* sti,
+                                        std::vector<Token>* out_tokens,
+                                        std::vector<size_t>* out_restarts) {
+  jpeg_comp_master* m = cinfo->master;
+  const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
+  const int comp_idx = scan_info->component_index[0];
+  const jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+  const int Al = scan_info->Al;
+  const int Ss = scan_info->Ss;
+  const int Se = scan_info->Se;
+  const uint64_t band = (~uint64_t{0} << Ss) & (~uint64_t{0} >> (63 - Se));
+  const size_t restart_interval = sti->restart_interval;
+  int restarts_to_go = restart_interval;
+  size_t num_blocks =
+      static_cast<size_t>(comp->height_in_blocks) * comp->width_in_blocks;
+  size_t num_restarts =
+      restart_interval > 0 ? DivCeil(num_blocks, restart_interval) : 1;
+  out_restarts->resize(num_restarts);
+  out_tokens->clear();
+  out_tokens->reserve(std::max<size_t>(256, num_blocks));
+  size_t restart_idx = 0;
+  int eob_run = 0;
+  size_t total_nz = 0;
+  size_t total_future_nz = 0;
+  const auto emit_eob_run = [&]() {
+    int nbits = jpegli::FloorLog2Nonzero<uint32_t>(eob_run);
+    int symbol = nbits << 4u;
+    out_tokens->emplace_back(context, symbol, eob_run & ((1 << nbits) - 1));
+    eob_run = 0;
+  };
+  for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
+    JBLOCKARRAY blocks = (*cinfo->mem->access_virt_barray)(
+        reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx], by,
+        1, FALSE);
+    for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx) {
+      if (restart_interval > 0 && restarts_to_go == 0) {
+        if (eob_run > 0) emit_eob_run();
+        (*out_restarts)[restart_idx++] = out_tokens->size();
+        restarts_to_go = restart_interval;
+      }
+      const coeff_t* block = &blocks[0][bx][0];
+      uint64_t nz_any = 0, nz_cur = 0;
+      ComputeACMasksSIMD(block, Al, &nz_any, &nz_cur);
+      uint64_t nz = nz_cur & band;
+      int num_future_nzeros =
+          (Al > 0) ? PopCount64SIMD((nz_any & ~nz_cur) & band) : 0;
+      int num_nzeros = 0;
+      int next_k = Ss;
+      while (nz != 0) {
+        int k = TrailingZeros64SIMD(nz);
+        nz &= nz - 1;
+        int r = k - next_k;
+        coeff_t temp = block[k];
+        coeff_t temp2;
+        if (temp < 0) {
+          temp = -temp;
+          temp >>= Al;
+          temp2 = ~temp;
+        } else {
+          temp >>= Al;
+          temp2 = temp;
+        }
+        if (eob_run > 0) emit_eob_run();
+        while (r > 15) {
+          out_tokens->emplace_back(context, 0xf0, 0);
+          r -= 16;
+        }
+        int nbits = jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1;
+        int symbol = (r << 4u) + nbits;
+        out_tokens->emplace_back(context, symbol, temp2 & ((1 << nbits) - 1));
+        ++num_nzeros;
+        next_k = k + 1;
+      }
+      if (next_k <= Se) {
+        ++eob_run;
+        if (eob_run == 0x7FFF) emit_eob_run();
+      }
+      total_nz += num_nzeros;
+      total_future_nz += num_future_nzeros;
+      --restarts_to_go;
+    }
+  }
+  if (eob_run > 0) {
+    emit_eob_run();
+  }
+  sti->num_nonzeros = total_nz;
+  sti->num_future_nonzeros = total_future_nz;
+  (*out_restarts)[restart_idx++] = out_tokens->size();
+}
+
+void TokenizeACRefinementScanPreallocSIMD(j_compress_ptr cinfo, int scan_index,
+                                          ScanTokenInfo* sti) {
+  jpeg_comp_master* m = cinfo->master;
+  const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
+  const int comp_idx = scan_info->component_index[0];
+  const jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+  const int Al = scan_info->Al;
+  const int Ss = scan_info->Ss;
+  const int Se = scan_info->Se;
+  const uint64_t band = (~uint64_t{0} << Ss) & (~uint64_t{0} >> (63 - Se));
+  const size_t restart_interval = sti->restart_interval;
+  int restarts_to_go = restart_interval;
+  RefToken token;
+  int eob_run = 0;
+  int eob_refbits = 0;
+  RefToken* next_token = sti->tokens;
+  RefToken* next_eob_token = next_token;
+  uint8_t* next_ref_bit = sti->refbits;
+  uint16_t* next_eobrun = sti->eobruns;
+  size_t restart_idx = 0;
+  size_t total_nz = 0;
+  for (JDIMENSION by = 0; by < comp->height_in_blocks; ++by) {
+    JBLOCKARRAY blocks = (*cinfo->mem->access_virt_barray)(
+        reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx], by,
+        1, FALSE);
+    for (JDIMENSION bx = 0; bx < comp->width_in_blocks; ++bx) {
+      if (restart_interval > 0 && restarts_to_go == 0) {
+        sti->restarts[restart_idx++] = next_token - sti->tokens;
+        restarts_to_go = restart_interval;
+        next_eob_token = next_token;
+        eob_run = eob_refbits = 0;
+      }
+      const coeff_t* block = &blocks[0][bx][0];
+      uint64_t nz_any = 0, nz_cur = 0;
+      ComputeACMasksSIMD(block, Al, &nz_any, &nz_cur);
+      uint64_t nz = nz_cur & band;
+      int num_eob_refinement_bits = 0;
+      int num_refinement_bits = 0;
+      int num_nzeros = 0;
+      int r = 0;
+      int next_k = Ss;
+      while (nz != 0) {
+        int k = TrailingZeros64SIMD(nz);
+        nz &= nz - 1;
+        r += k - next_k;
+        next_k = k + 1;
+        int absval = block[k];
+        const int mask = absval >> (8 * sizeof(int) - 1);
+        absval += mask;
+        absval ^= mask;
+        absval >>= Al;
+        while (r > 15) {
+          token.symbol = 0xf0;
+          token.refbits = num_refinement_bits;
+          *next_token++ = token;
+          r -= 16;
+          num_eob_refinement_bits += num_refinement_bits;
+          num_refinement_bits = 0;
+        }
+        if (absval > 1) {
+          *next_ref_bit++ = absval & 1u;
+          ++num_refinement_bits;
+          continue;
+        }
+        int symbol = (r << 4u) + 1 + ((mask + 1) << 1);
+        token.symbol = symbol;
+        token.refbits = num_refinement_bits;
+        *next_token++ = token;
+        ++num_nzeros;
+        num_refinement_bits = 0;
+        num_eob_refinement_bits = 0;
+        r = 0;
+        next_eob_token = next_token;
+        eob_run = eob_refbits = 0;
+      }
+      r += (Se + 1) - next_k;
+      if (r > 0 || num_eob_refinement_bits + num_refinement_bits > 0) {
+        ++eob_run;
+        eob_refbits += num_eob_refinement_bits + num_refinement_bits;
+        if (eob_refbits > 255) {
+          ++next_eob_token;
+          eob_refbits = num_eob_refinement_bits + num_refinement_bits;
+          eob_run = 1;
+        }
+        next_token = next_eob_token;
+        next_token->refbits = eob_refbits;
+        if (eob_run == 1) {
+          next_token->symbol = 0;
+        } else if (eob_run == 2) {
+          next_token->symbol = 16;
+          *next_eobrun++ = 0;
+        } else if ((eob_run & (eob_run - 1)) == 0) {
+          next_token->symbol += 16;
+          next_eobrun[-1] = 0;
+        } else {
+          ++next_eobrun[-1];
+        }
+        ++next_token;
+        if (eob_run == 0x7fff) {
+          next_eob_token = next_token;
+          eob_run = eob_refbits = 0;
+        }
+      }
+      total_nz += num_nzeros;
+      --restarts_to_go;
+    }
+  }
+  sti->num_nonzeros = total_nz;
+  sti->num_tokens = next_token - sti->tokens;
+  sti->restarts[restart_idx++] = sti->num_tokens;
+}
+
 void TokenizeACProgressiveScanSIMD(j_compress_ptr cinfo, int scan_index,
                                    int context, ScanTokenInfo* sti) {
   jpeg_comp_master* m = cinfo->master;
@@ -748,7 +951,9 @@ size_t EstimateNumTokens(j_compress_ptr cinfo, size_t mcu_y, size_t ysize_mcus,
 namespace {
 HWY_EXPORT(ComputeTokensSequential);
 HWY_EXPORT(TokenizeACProgressiveScanSIMD);
+HWY_EXPORT(TokenizeACProgressiveScanToVecSIMD);
 HWY_EXPORT(TokenizeACRefinementScanSIMD);
+HWY_EXPORT(TokenizeACRefinementScanPreallocSIMD);
 HWY_EXPORT(PrepareACSampleSIMD);
 HWY_EXPORT(CostACScanSIMD);
 HWY_EXPORT(CostFirstACScansSinglePassSIMD);
@@ -932,8 +1137,242 @@ void TokenizeScan(j_compress_ptr cinfo, size_t scan_index, int ac_ctx_offset,
 
 }  // namespace
 
+void TokenizeProgressiveDCScanToBuf(j_compress_ptr cinfo, size_t scan_index,
+                                    ScanTokenInfo* sti, Token* out_tokens,
+                                    std::vector<size_t>* out_restarts) {
+  jpeg_comp_master* m = cinfo->master;
+  const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
+  size_t restart_interval = sti->restart_interval;
+  int restarts_to_go = restart_interval;
+  coeff_t last_dc_coeff[MAX_COMPS_IN_SCAN] = {0};
+  const bool is_interleaved = (scan_info->comps_in_scan > 1);
+  const int Ah = scan_info->Ah;
+  const int Al = scan_info->Al;
+  HWY_ALIGN constexpr coeff_t kSinkBlock[DCTSIZE2] = {0};
+  size_t num_restarts =
+      restart_interval > 0
+          ? DivCeil(sti->MCU_rows_in_scan * sti->MCUs_per_row, restart_interval)
+          : 1;
+  out_restarts->resize(num_restarts);
+  size_t restart_idx = 0;
+  Token* next_token = out_tokens;
+  size_t block_idx = 0;
+  for (size_t mcu_y = 0; mcu_y < sti->MCU_rows_in_scan; ++mcu_y) {
+    JBLOCKARRAY blocks[MAX_COMPS_IN_SCAN];
+    for (int i = 0; i < scan_info->comps_in_scan; ++i) {
+      int comp_idx = scan_info->component_index[i];
+      jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+      int n_blocks_y = is_interleaved ? comp->v_samp_factor : 1;
+      int by0 = mcu_y * n_blocks_y;
+      int block_rows_left = comp->height_in_blocks - by0;
+      int max_block_rows = std::min(n_blocks_y, block_rows_left);
+      blocks[i] = (*cinfo->mem->access_virt_barray)(
+          reinterpret_cast<j_common_ptr>(cinfo), m->coeff_buffers[comp_idx],
+          by0, max_block_rows, FALSE);
+    }
+    for (size_t mcu_x = 0; mcu_x < sti->MCUs_per_row; ++mcu_x) {
+      if (restart_interval > 0 && restarts_to_go == 0) {
+        (*out_restarts)[restart_idx++] =
+            Ah > 0 ? block_idx : static_cast<size_t>(next_token - out_tokens);
+        memset(last_dc_coeff, 0, sizeof(last_dc_coeff));
+        restarts_to_go = restart_interval;
+      }
+      for (int i = 0; i < scan_info->comps_in_scan; ++i) {
+        int comp_idx = scan_info->component_index[i];
+        jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+        int n_blocks_y = is_interleaved ? comp->v_samp_factor : 1;
+        int n_blocks_x = is_interleaved ? comp->h_samp_factor : 1;
+        for (int iy = 0; iy < n_blocks_y; ++iy) {
+          for (int ix = 0; ix < n_blocks_x; ++ix) {
+            size_t block_y = mcu_y * n_blocks_y + iy;
+            size_t block_x = mcu_x * n_blocks_x + ix;
+            const coeff_t* block =
+                (block_x >= comp->width_in_blocks ||
+                 block_y >= comp->height_in_blocks)
+                    ? kSinkBlock
+                    : &blocks[i][iy][block_x][0];
+            if (Ah == 0) {
+              TokenizeProgressiveDC(block, comp_idx, Al, last_dc_coeff + i,
+                                    &next_token);
+            } else {
+              sti->refbits[block_idx] = (block[0] >> Al) & 1;
+            }
+            ++block_idx;
+          }
+        }
+      }
+      --restarts_to_go;
+    }
+  }
+  (*out_restarts)[restart_idx++] =
+      Ah > 0 ? sti->num_blocks : static_cast<size_t>(next_token - out_tokens);
+}
+
 void TokenizeJpeg(j_compress_ptr cinfo) {
   jpeg_comp_master* m = cinfo->master;
+  size_t total_all_blocks = 0;
+  for (int c = 0; c < cinfo->num_components; ++c) {
+    total_all_blocks +=
+        static_cast<size_t>(cinfo->comp_info[c].height_in_blocks) *
+        cinfo->comp_info[c].width_in_blocks;
+  }
+  if (cinfo->progressive_mode && cinfo->num_scans > 1 &&
+      total_all_blocks >= 4096) {
+    ScopedThreadPool* pool_ptr = GetOrCreateEncodeThreadPool(cinfo, 12);
+    if (pool_ptr && pool_ptr->NumThreads() > 1) {
+      const int nscans = cinfo->num_scans;
+      // Wave 1: All Ah == 0 scans (DC and first-AC) + DC refinement scans in
+      // parallel. Pre-allocate DC outputs on main thread; first-AC scans write
+      // to independent std::vector<Token> buffers.
+      std::vector<int> wave1_scans;
+      std::vector<int> wave2_scans;
+      wave1_scans.reserve(nscans);
+      wave2_scans.reserve(nscans);
+      std::vector<Token*> dc_bufs(nscans, nullptr);
+      std::vector<std::vector<Token>> ac_vecs(nscans);
+      std::vector<std::vector<size_t>> scan_restarts(nscans);
+
+      for (int i = 0; i < nscans; ++i) {
+        const jpeg_scan_info* si = &cinfo->scan_info[i];
+        ScanTokenInfo* sti = &m->scan_token_info[i];
+        if (si->Ss == 0) {
+          if (si->Ah > 0) {
+            sti->refbits = Allocate<uint8_t>(cinfo, sti->num_blocks, JPOOL_IMAGE);
+          } else {
+            dc_bufs[i] = Allocate<Token>(cinfo, sti->num_blocks, JPOOL_IMAGE);
+          }
+          wave1_scans.push_back(i);
+        } else if (si->Ah == 0) {
+          wave1_scans.push_back(i);
+        } else {
+          wave2_scans.push_back(i);
+        }
+      }
+      // Sort wave1 so largest scans (luma AC/DC) start first.
+      std::stable_sort(
+          wave1_scans.begin(), wave1_scans.end(), [&](int a, int b) {
+            return m->scan_token_info[a].num_blocks >
+                   m->scan_token_info[b].num_blocks;
+          });
+      std::atomic<size_t> next_w1(0);
+      pool_ptr->RunN(
+          std::min<size_t>(pool_ptr->NumThreads(), wave1_scans.size()),
+          [&](size_t /*tid*/, size_t /*nt*/) {
+            for (;;) {
+              size_t k = next_w1.fetch_add(1, std::memory_order_relaxed);
+              if (k >= wave1_scans.size()) break;
+              int i = wave1_scans[k];
+              const jpeg_scan_info* si = &cinfo->scan_info[i];
+              ScanTokenInfo* sti = &m->scan_token_info[i];
+              if (si->Ss == 0) {
+                TokenizeProgressiveDCScanToBuf(cinfo, i, sti, dc_bufs[i],
+                                               &scan_restarts[i]);
+              } else {
+                HWY_DYNAMIC_DISPATCH(TokenizeACProgressiveScanToVecSIMD)(
+                    cinfo, i, m->ac_ctx_offset[i], sti, &ac_vecs[i],
+                    &scan_restarts[i]);
+              }
+            }
+          });
+
+      // Commit Wave 1 token arrays and restarts on main thread in scan order,
+      // and accumulate exact per-component nonzero bounds for Wave 2.
+      size_t comp_nz_bound[kMaxComponents] = {};
+      size_t ta_idx = 0;
+      m->total_num_tokens = 0;
+      for (int i = 0; i < nscans; ++i) {
+        const jpeg_scan_info* si = &cinfo->scan_info[i];
+        ScanTokenInfo* sti = &m->scan_token_info[i];
+        if (si->Ss == 0) {
+          if (si->Ah > 0) {
+            sti->token_offset = 0;
+            sti->num_tokens = sti->num_blocks;
+            sti->restarts = Allocate<size_t>(
+                cinfo, scan_restarts[i].size(), JPOOL_IMAGE);
+            memcpy(sti->restarts, scan_restarts[i].data(),
+                   scan_restarts[i].size() * sizeof(size_t));
+          } else {
+            sti->token_offset = m->total_num_tokens;
+            sti->num_tokens = sti->num_blocks;
+            m->token_arrays[ta_idx].tokens = dc_bufs[i];
+            m->token_arrays[ta_idx].num_tokens = sti->num_blocks;
+            sti->restarts = Allocate<size_t>(
+                cinfo, scan_restarts[i].size(), JPOOL_IMAGE);
+            for (size_t r = 0; r < scan_restarts[i].size(); ++r) {
+              sti->restarts[r] = sti->token_offset + scan_restarts[i][r];
+            }
+            m->total_num_tokens += sti->num_blocks;
+            ++ta_idx;
+          }
+        } else if (si->Ah == 0) {
+          int comp_idx = si->component_index[0];
+          comp_nz_bound[comp_idx] += sti->num_nonzeros + sti->num_future_nonzeros;
+          const size_t ntok = ac_vecs[i].size();
+          sti->token_offset = m->total_num_tokens;
+          sti->num_tokens = ntok;
+          if (ntok > 0) {
+            Token* dst = Allocate<Token>(cinfo, ntok, JPOOL_IMAGE);
+            memcpy(dst, ac_vecs[i].data(), ntok * sizeof(Token));
+            m->token_arrays[ta_idx].tokens = dst;
+            m->token_arrays[ta_idx].num_tokens = ntok;
+            ++ta_idx;
+          }
+          std::vector<Token>().swap(ac_vecs[i]);
+          sti->restarts = Allocate<size_t>(
+              cinfo, scan_restarts[i].size(), JPOOL_IMAGE);
+          for (size_t r = 0; r < scan_restarts[i].size(); ++r) {
+            sti->restarts[r] = sti->token_offset + scan_restarts[i][r];
+          }
+          m->total_num_tokens += ntok;
+        }
+      }
+      m->cur_token_array = (ta_idx > 0) ? (ta_idx - 1) : 0;
+
+      // Wave 2: Pre-allocate exact upper bounds on main thread and run all AC
+      // refinement scans in parallel.
+      if (!wave2_scans.empty()) {
+        for (int i : wave2_scans) {
+          const jpeg_scan_info* si = &cinfo->scan_info[i];
+          ScanTokenInfo* sti = &m->scan_token_info[i];
+          int comp_idx = si->component_index[0];
+          const jpeg_component_info* comp = &cinfo->comp_info[comp_idx];
+          size_t num_blocks = static_cast<size_t>(comp->height_in_blocks) *
+                              comp->width_in_blocks;
+          size_t num_restarts =
+              sti->restart_interval > 0
+                  ? DivCeil(num_blocks, sti->restart_interval)
+                  : 1;
+          size_t nz_cap = std::max<size_t>(1, comp_nz_bound[comp_idx]);
+          size_t tok_cap =
+              nz_cap + (1 + (si->Se - si->Ss) / 16) * num_blocks;
+          sti->tokens = Allocate<RefToken>(cinfo, tok_cap, JPOOL_IMAGE);
+          sti->refbits = Allocate<uint8_t>(cinfo, nz_cap, JPOOL_IMAGE);
+          sti->eobruns = Allocate<uint16_t>(
+              cinfo, std::max<size_t>(1, num_blocks / 2), JPOOL_IMAGE);
+          sti->restarts = Allocate<size_t>(cinfo, num_restarts, JPOOL_IMAGE);
+        }
+        std::stable_sort(
+            wave2_scans.begin(), wave2_scans.end(), [&](int a, int b) {
+              return m->scan_token_info[a].num_blocks >
+                     m->scan_token_info[b].num_blocks;
+            });
+        std::atomic<size_t> next_w2(0);
+        pool_ptr->RunN(
+            std::min<size_t>(pool_ptr->NumThreads(), wave2_scans.size()),
+            [&](size_t /*tid*/, size_t /*nt*/) {
+              for (;;) {
+                size_t k = next_w2.fetch_add(1, std::memory_order_relaxed);
+                if (k >= wave2_scans.size()) break;
+                int i = wave2_scans[k];
+                HWY_DYNAMIC_DISPATCH(TokenizeACRefinementScanPreallocSIMD)(
+                    cinfo, i, &m->scan_token_info[i]);
+              }
+            });
+      }
+      return;
+    }
+  }
+
   std::vector<int> processed(cinfo->num_scans);
   size_t max_refinement_tokens = 0;
   size_t num_refinement_bits = 0;
