@@ -138,6 +138,42 @@ TEST(EncodeAPITest, ReuseCinfoCallerSuppliedBuffer) {
   free(buffer);
 }
 
+TEST(EncodeAPITest, QuantTableSlot3WithUnsetDistance) {
+  uint8_t* buffer = nullptr;
+  unsigned long buffer_size = 0;  // NOLINT
+  jpeg_compress_struct cinfo;
+  const auto try_catch_block = [&]() -> bool {
+    ERROR_HANDLER_SETUP(jpegli);
+    jpegli_create_compress(&cinfo);
+    jpegli_mem_dest(&cinfo, &buffer, &buffer_size);
+    cinfo.image_width = 16;
+    cinfo.image_height = 16;
+    cinfo.input_components = 3;
+    cinfo.in_color_space = JCS_RGB;
+    cinfo.data_precision = 8;
+    cinfo.optimize_coding = TRUE;
+    jpegli_default_colorspace(&cinfo);
+    unsigned int basic_table[DCTSIZE2];
+    for (unsigned int& v : basic_table) v = 16;
+    jpegli_add_quant_table(&cinfo, 0, basic_table, 100, TRUE);
+    jpegli_add_quant_table(&cinfo, 1, basic_table, 100, TRUE);
+    jpegli_add_quant_table(&cinfo, 3, basic_table, 100, TRUE);
+    cinfo.comp_info[2].quant_tbl_no = 3;
+    jpegli_start_compress(&cinfo, TRUE);
+    std::vector<JSAMPLE> row(16 * 3, 128);
+    JSAMPROW row_ptr = row.data();
+    for (int y = 0; y < 16; ++y) {
+      jpegli_write_scanlines(&cinfo, &row_ptr, 1);
+    }
+    jpegli_finish_compress(&cinfo);
+    return true;
+  };
+  EXPECT_TRUE(try_catch_block());
+  jpegli_destroy_compress(&cinfo);
+  EXPECT_GT(buffer_size, 0u);
+  if (buffer) free(buffer);
+}
+
 std::vector<TestConfig> GenerateBasicConfigs() {
   std::vector<TestConfig> all_configs;
   for (int samp : {1, 2}) {

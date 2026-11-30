@@ -1336,6 +1336,27 @@ TEST(DecoderErrorHandlingTest, InvalidSOS) {
   }
 }
 
+TEST(DecoderErrorHandlingTest, InvalidExternalColorMapSize) {
+  for (int num_colors : {-1, 0, 257}) {
+    jpeg_decompress_struct cinfo;
+    JSAMPLE cmap_data[3][257] = {};
+    JSAMPROW cmap[3] = {cmap_data[0], cmap_data[1], cmap_data[2]};
+    const auto try_catch_block = [&]() -> bool {
+      ERROR_HANDLER_SETUP(jpegli);
+      jpegli_create_decompress(&cinfo);
+      jpegli_mem_src(&cinfo, kCompressed0, kLen0);
+      jpegli_read_header(&cinfo, TRUE);
+      cinfo.quantize_colors = TRUE;
+      cinfo.colormap = cmap;
+      cinfo.actual_number_of_colors = num_colors;
+      jpegli_start_decompress(&cinfo);
+      return true;
+    };
+    EXPECT_FALSE(try_catch_block()) << "num_colors=" << num_colors;
+    jpegli_destroy_decompress(&cinfo);
+  }
+}
+
 TEST(DecoderErrorHandlingTest, MutateSingleBytes) {
   for (size_t pos = 0; pos < kLen0; ++pos) {
     std::vector<uint8_t> compressed(kCompressed0, kCompressed0 + kLen0);

@@ -596,7 +596,10 @@ float QuantValsToDistance(j_compress_ptr cinfo) {
   for (int c = 0; c < cinfo->num_components; ++c) {
     int quant_idx = cinfo->comp_info[c].quant_tbl_no;
     uint16_t* quantval = cinfo->quant_tbl_ptrs[quant_idx]->quantval;
-    const float* base_qm = &kBaseQuantMatrixYCbCr[quant_idx * DCTSIZE2];
+    // kBaseQuantMatrixYCbCr only has 3 tables (Y, Cb, Cr); reuse table 2 for
+    // quant table slot 3 (and clamp negative indices defensively).
+    int base_idx = std::max(0, std::min(quant_idx, 2));
+    const float* base_qm = &kBaseQuantMatrixYCbCr[base_idx * DCTSIZE2];
     for (int k = 0; k < DCTSIZE2; ++k) {
       float dmin = 0.0;
       float dmax = kDistMax;
