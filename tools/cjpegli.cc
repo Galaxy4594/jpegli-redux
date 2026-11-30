@@ -290,6 +290,7 @@ int CJpegliMain(int argc, const char* argv[]) {
     fprintf(stderr, "Read %ux%u image, %" PRIuS " bytes.\n", ppf.info.xsize,
             ppf.info.ysize, input_bytes.size());
   }
+  std::vector<uint8_t>().swap(input_bytes);
 
   {
     float correction = args.color_shift_correction;
