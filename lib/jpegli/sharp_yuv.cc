@@ -12,6 +12,7 @@
 
 #include "lib/jpegli/common.h"
 #include "lib/jpegli/encode_internal.h"
+#include "lib/jpegli/scoped_thread_pool.h"
 
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "lib/jpegli/sharp_yuv.cc"
@@ -308,8 +309,256 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
                      best_cr_ws->Row(actual_down_height + 1));
   }
 
-  // Fused initial pass: read 2 rows at a time into L1/L2-hot lin_r/g/b[0..1],
-  // compute target_y and best_y, and immediately box-downsample to target_cb/cr.
+  float sy_step = 1.0f;
+  if (m->distance > 1.2f) {
+    float t = std::min(1.0f, (m->distance - 1.2f) / 1.8f);
+    sy_step = 1.0f - 0.50f * t;
+  }
+  const auto vstep = Set(d, sy_step);
+  const auto vmin = Set(d, 0.0f);
+  const auto vmax = Set(d, 255.0f);
+  const float diff_y_threshold = 3.0f * high_size;
+  const float iter0_threshold = 0.25f * high_size;
+
+  ScopedThreadPool* pool_ptr =
+      (xsize_padded >= 1024) ? GetOrCreateEncodeThreadPool(cinfo, 12) : nullptr;
+  // Cap active sharp_yuv threads to 4 (2 chroma rows per thread when
+  // down_height == 8) to avoid hyperthread contention on spin barriers.
+  const size_t active_threads =
+      (pool_ptr && pool_ptr->NumThreads() > 1 && down_height > 1)
+          ? std::min<size_t>({pool_ptr->NumThreads(), down_height, 4})
+          : 1;
+
+  if (active_threads > 1) {
+    // Parallel 1-dispatch path: all down_height chroma row pairs execute
+    // concurrently across active_threads with sense-reversing spin barriers.
+    // Each row pair y owns its own disjoint 2-row slice (y*2, y*2+1) of
+    // lin_r/g/b_ws and up_cb/cr_ws to remain L2-resident per core.
+    SpinBarrier barrier(active_threads);
+    float row_diff_y[MAX_SAMP_FACTOR * DCTSIZE / 2] = {};
+    float prev_diff_y_sum = 1e30f;
+    bool stop_iter = false;
+
+    pool_ptr->RunN(active_threads, [&](size_t tid, size_t /*nt*/) {
+      size_t sense = 0;
+
+      // Phase 1: Initial RGB->Linear->target_y and box-downsampled chroma.
+      for (size_t y = tid; y < down_height; y += active_threads) {
+        for (size_t iy = 0; iy < 2; ++iy) {
+          const size_t yy = y * 2 + iy;
+          const float* row_y = m->smooth_input[0]->Row(y0 + yy);
+          const float* row_cb =
+              have_rgb_input ? nullptr : m->smooth_input[1]->Row(y0 + yy);
+          const float* row_cr =
+              have_rgb_input ? nullptr : m->smooth_input[2]->Row(y0 + yy);
+          const float* row_r =
+              have_rgb_input ? m->input_rgb[0].Row(y0 + yy) : nullptr;
+          const float* row_g =
+              have_rgb_input ? m->input_rgb[1].Row(y0 + yy) : nullptr;
+          const float* row_b =
+              have_rgb_input ? m->input_rgb[2].Row(y0 + yy) : nullptr;
+          float* ty_out = target_y_ws->Row(yy);
+          float* by_out = best_y_ws->Row(yy);
+          float* lr_out = lin_r_ws->Row(yy);
+          float* lg_out = lin_g_ws->Row(yy);
+          float* lb_out = lin_b_ws->Row(yy);
+
+          for (size_t x = 0; x + N <= xsize_padded; x += N) {
+            auto py = LoadU(d, row_y + x);
+            decltype(py) r, g, b;
+            if (have_rgb_input) {
+              r = LoadU(d, row_r + x);
+              g = LoadU(d, row_g + x);
+              b = LoadU(d, row_b + x);
+            } else {
+              auto pcb = LoadU(d, row_cb + x);
+              auto pcr = LoadU(d, row_cr + x);
+              YCbCrToRGB_SIMD(d, py, pcb, pcr, &r, &g, &b);
+            }
+            auto lin_r = GammaToLinear_SIMD(d, r);
+            auto lin_g = GammaToLinear_SIMD(d, g);
+            auto lin_b = GammaToLinear_SIMD(d, b);
+            auto lin_y = TempLuma_SIMD(d, lin_r, lin_g, lin_b);
+            auto t_y = LinearToGamma_SIMD(d, lin_y);
+            StoreU(t_y, d, ty_out + x);
+            StoreU(py, d, by_out + x);
+            StoreU(lin_r, d, lr_out + x);
+            StoreU(lin_g, d, lg_out + x);
+            StoreU(lin_b, d, lb_out + x);
+          }
+        }
+        if (y < actual_down_height) {
+          float* dcb = target_cb_ws->Row(y);
+          float* dcr = target_cr_ws->Row(y);
+          BoxDownsampleRow(lin_r_ws->Row(y * 2), lin_g_ws->Row(y * 2),
+                           lin_b_ws->Row(y * 2), lin_r_ws->Row(y * 2 + 1),
+                           lin_g_ws->Row(y * 2 + 1), lin_b_ws->Row(y * 2 + 1),
+                           down_width, dcb, dcr);
+          memcpy(best_cb_ws->Row(y + 1), dcb, down_width * sizeof(float));
+          memcpy(best_cr_ws->Row(y + 1), dcr, down_width * sizeof(float));
+          best_cb_ws->PadRow(y + 1, down_width, 1);
+          best_cr_ws->PadRow(y + 1, down_width, 1);
+          if (y == 0 && !has_top_halo) {
+            memcpy(best_cb_ws->Row(0), best_cb_ws->Row(1),
+                   down_width * sizeof(float));
+            memcpy(best_cr_ws->Row(0), best_cr_ws->Row(1),
+                   down_width * sizeof(float));
+            best_cb_ws->PadRow(0, down_width, 1);
+            best_cr_ws->PadRow(0, down_width, 1);
+          }
+          if (y + 1 == actual_down_height && !has_bot_halo) {
+            memcpy(best_cb_ws->Row(actual_down_height + 1),
+                   best_cb_ws->Row(actual_down_height),
+                   down_width * sizeof(float));
+            memcpy(best_cr_ws->Row(actual_down_height + 1),
+                   best_cr_ws->Row(actual_down_height),
+                   down_width * sizeof(float));
+            best_cb_ws->PadRow(actual_down_height + 1, down_width, 1);
+            best_cr_ws->PadRow(actual_down_height + 1, down_width, 1);
+          }
+        }
+      }
+      if (tid == 0) {
+        if (has_top_halo) {
+          best_cb_ws->PadRow(0, down_width, 1);
+          best_cr_ws->PadRow(0, down_width, 1);
+        }
+        if (has_bot_halo) {
+          best_cb_ws->PadRow(actual_down_height + 1, down_width, 1);
+          best_cr_ws->PadRow(actual_down_height + 1, down_width, 1);
+        }
+      }
+      barrier.ArriveAndWait(sense);
+
+      // Phase 2: Iterative sharp_yuv refinement (up to 4 iterations).
+      for (int iter = 0; iter < 4; ++iter) {
+        for (size_t y = tid; y < actual_down_height; y += active_threads) {
+          auto row_acc_y = Zero(d);
+          TentUpsampleRow(best_cb_ws->Row(y), best_cb_ws->Row(y + 1),
+                          best_cb_ws->Row(y + 2), down_width,
+                          up_cb_ws->Row(y * 2), up_cb_ws->Row(y * 2 + 1));
+          TentUpsampleRow(best_cr_ws->Row(y), best_cr_ws->Row(y + 1),
+                          best_cr_ws->Row(y + 2), down_width,
+                          up_cr_ws->Row(y * 2), up_cr_ws->Row(y * 2 + 1));
+
+          for (int iy = 0; iy < 2; ++iy) {
+            size_t yy = y * 2 + iy;
+            float* row_best_y = best_y_ws->Row(yy);
+            const float* row_up_cb = up_cb_ws->Row(yy);
+            const float* row_up_cr = up_cr_ws->Row(yy);
+            const float* row_target_y = target_y_ws->Row(yy);
+            float* row_lin_r = lin_r_ws->Row(yy);
+            float* row_lin_g = lin_g_ws->Row(yy);
+            float* row_lin_b = lin_b_ws->Row(yy);
+
+            for (size_t x = 0; x + N <= xsize_padded; x += N) {
+              auto py = LoadU(d, row_best_y + x);
+              auto ucb = LoadU(d, row_up_cb + x);
+              auto ucr = LoadU(d, row_up_cr + x);
+              Vec<D> r, g, b;
+              YCbCrToRGB_SIMD(d, py, ucb, ucr, &r, &g, &b);
+              auto lin_r = GammaToLinear_SIMD(d, r);
+              auto lin_g = GammaToLinear_SIMD(d, g);
+              auto lin_b = GammaToLinear_SIMD(d, b);
+              auto lin_y = TempLuma_SIMD(d, lin_r, lin_g, lin_b);
+              auto dec_y = LinearToGamma_SIMD(d, lin_y);
+              auto ey = Sub(LoadU(d, row_target_y + x), dec_y);
+              row_acc_y = Add(row_acc_y, Abs(ey));
+
+              StoreU(Min(Max(Add(py, ey), vmin), vmax), d, row_best_y + x);
+              StoreU(lin_r, d, row_lin_r + x);
+              StoreU(lin_g, d, row_lin_g + x);
+              StoreU(lin_b, d, row_lin_b + x);
+            }
+          }
+          row_diff_y[y] = ReduceSum(d, row_acc_y);
+
+          const float* row_best_cb = best_cb_ws->Row(y + 1);
+          const float* row_best_cr = best_cr_ws->Row(y + 1);
+          float* row_err_cb = err_cb_ws->Row(y);
+          float* row_err_cr = err_cr_ws->Row(y);
+          const float* row_tgt_cb = target_cb_ws->Row(y);
+          const float* row_tgt_cr = target_cr_ws->Row(y);
+
+          BoxDownsampleRow(lin_r_ws->Row(y * 2), lin_g_ws->Row(y * 2),
+                           lin_b_ws->Row(y * 2), lin_r_ws->Row(y * 2 + 1),
+                           lin_g_ws->Row(y * 2 + 1), lin_b_ws->Row(y * 2 + 1),
+                           down_width, row_err_cb, row_err_cr);
+
+          for (size_t x = 0; x + N <= down_width; x += N) {
+            auto bcb = LoadU(d, row_best_cb + x);
+            auto bcr = LoadU(d, row_best_cr + x);
+            auto tcb = LoadU(d, row_tgt_cb + x);
+            auto tcr = LoadU(d, row_tgt_cr + x);
+            auto dcb = LoadU(d, row_err_cb + x);
+            auto dcr = LoadU(d, row_err_cr + x);
+            auto ncb = Min(Max(MulAdd(vstep, Sub(tcb, dcb), bcb), vmin), vmax);
+            auto ncr = Min(Max(MulAdd(vstep, Sub(tcr, dcr), bcr), vmin), vmax);
+            StoreU(ncb, d, row_err_cb + x);
+            StoreU(ncr, d, row_err_cr + x);
+          }
+        }
+        barrier.ArriveAndWait(sense);
+
+        for (size_t y = tid; y < actual_down_height; y += active_threads) {
+          memcpy(best_cb_ws->Row(y + 1), err_cb_ws->Row(y),
+                 down_width * sizeof(float));
+          memcpy(best_cr_ws->Row(y + 1), err_cr_ws->Row(y),
+                 down_width * sizeof(float));
+          best_cb_ws->PadRow(y + 1, down_width, 1);
+          best_cr_ws->PadRow(y + 1, down_width, 1);
+          if (y == 0 && !has_top_halo) {
+            memcpy(best_cb_ws->Row(0), best_cb_ws->Row(1),
+                   down_width * sizeof(float));
+            memcpy(best_cr_ws->Row(0), best_cr_ws->Row(1),
+                   down_width * sizeof(float));
+            best_cb_ws->PadRow(0, down_width, 1);
+            best_cr_ws->PadRow(0, down_width, 1);
+          }
+          if (y + 1 == actual_down_height && !has_bot_halo) {
+            memcpy(best_cb_ws->Row(actual_down_height + 1),
+                   best_cb_ws->Row(actual_down_height),
+                   down_width * sizeof(float));
+            memcpy(best_cr_ws->Row(actual_down_height + 1),
+                   best_cr_ws->Row(actual_down_height),
+                   down_width * sizeof(float));
+            best_cb_ws->PadRow(actual_down_height + 1, down_width, 1);
+            best_cr_ws->PadRow(actual_down_height + 1, down_width, 1);
+          }
+        }
+        if (tid == 0) {
+          float diff_y_sum = 0.0f;
+          for (size_t y = 0; y < actual_down_height; ++y) {
+            diff_y_sum += row_diff_y[y];
+          }
+          stop_iter =
+              (iter == 0 && diff_y_sum < iter0_threshold) ||
+              (iter > 0 &&
+               (diff_y_sum < diff_y_threshold || diff_y_sum > prev_diff_y_sum));
+          prev_diff_y_sum = diff_y_sum;
+        }
+        barrier.ArriveAndWait(sense);
+        if (stop_iter) break;
+      }
+
+      // Phase 3: Write best_y and best_cb/cr to raw_data output buffers.
+      const size_t y_out0 = y0 / 2;
+      for (size_t y = tid; y < down_height; y += active_threads) {
+        memcpy(m->raw_data[0]->Row(y0 + y * 2), best_y_ws->Row(y * 2),
+               xsize_padded * sizeof(float));
+        memcpy(m->raw_data[0]->Row(y0 + y * 2 + 1), best_y_ws->Row(y * 2 + 1),
+               xsize_padded * sizeof(float));
+        size_t copy_y = std::min(y, actual_down_height - 1);
+        memcpy(m->raw_data[1]->Row(y_out0 + y), best_cb_ws->Row(copy_y + 1),
+               down_width * sizeof(float));
+        memcpy(m->raw_data[2]->Row(y_out0 + y), best_cr_ws->Row(copy_y + 1),
+               down_width * sizeof(float));
+      }
+    });
+    return;
+  }
+
+  // Single-threaded path: fused initial pass (2 rows at a time in L1/L2).
   for (size_t y = 0; y < down_height; ++y) {
     for (size_t iy = 0; iy < 2; ++iy) {
       const size_t yy = y * 2 + iy;
@@ -365,22 +614,7 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
     }
   }
 
-  // Distance-aware Chroma update damping: at high quality (distance <= 1.2)
-  // apply full sharp_yuv chroma refinement; at lower quality (distance >= 3.0)
-  // dampen the chroma update step toward 0.50 so we do not inject high-frequency
-  // chroma energy that the quantizer will discard while leaving mismatched Y
-  // compensation halos.
-  float sy_step = 1.0f;
-  if (m->distance > 1.2f) {
-    float t = std::min(1.0f, (m->distance - 1.2f) / 1.8f);
-    sy_step = 1.0f - 0.50f * t;
-  }
-  const auto vstep = Set(d, sy_step);
-  const auto vmin = Set(d, 0.0f);
-  const auto vmax = Set(d, 255.0f);
   float prev_diff_y_sum = 1e30f;
-  const float diff_y_threshold = 3.0f * high_size;
-  const float iter0_threshold = 0.25f * high_size;
 
   for (int iter = 0; iter < 4; ++iter) {
     float diff_y_sum = 0.0f;

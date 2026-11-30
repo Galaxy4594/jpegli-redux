@@ -17,6 +17,8 @@
 
 namespace jpegli {
 
+class ScopedThreadPool;
+
 constexpr unsigned char kICCSignature[12] = {
     0x49, 0x43, 0x43, 0x5F, 0x50, 0x52, 0x4F, 0x46, 0x49, 0x4C, 0x45, 0x00};
 constexpr int kICCMarker = JPEG_APP0 + 2;
@@ -156,6 +158,13 @@ struct jpeg_comp_master {
   float aq_scale;
   uint8_t* text_block_map[jpegli::kMaxComponents];
   jpegli::RowBuffer<float> sharpyuv_workspace[13];
+  jpegli::ScopedThreadPool* thread_pool;
 };
+
+namespace jpegli {
+ScopedThreadPool* GetOrCreateEncodeThreadPool(j_compress_ptr cinfo,
+                                              size_t max_threads = 12);
+void DestroyEncodeThreadPool(jpeg_comp_master* m);
+}  // namespace jpegli
 
 #endif  // JPEGLI_LIB_JPEGLI_ENCODE_INTERNAL_H_

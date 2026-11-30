@@ -8,11 +8,41 @@
 
 #include "lib/jpegli/common_internal.h"
 #include "lib/jpegli/decode_internal.h"
+#include "lib/jpegli/encode_internal.h"
 #include "lib/jpegli/memory_manager.h"
+#include "lib/jpegli/scoped_thread_pool.h"
 #include "lib/jpegli/types.h"
+
+namespace jpegli {
+
+ScopedThreadPool* GetOrCreateEncodeThreadPool(j_compress_ptr cinfo,
+                                              size_t max_threads) {
+  jpeg_comp_master* m = cinfo->master;
+  if (m->thread_pool != nullptr) {
+    return m->thread_pool;
+  }
+  const unsigned hw = std::thread::hardware_concurrency();
+  const size_t nt =
+      (hw > 1) ? std::min<size_t>(hw, std::max<size_t>(1, max_threads)) : 1;
+  m->thread_pool = new ScopedThreadPool(nt);
+  return m->thread_pool;
+}
+
+void DestroyEncodeThreadPool(jpeg_comp_master* m) {
+  if (m != nullptr && m->thread_pool != nullptr) {
+    delete m->thread_pool;
+    m->thread_pool = nullptr;
+  }
+}
+
+}  // namespace jpegli
 
 void jpegli_abort(j_common_ptr cinfo) {
   if (cinfo->mem == nullptr) return;
+  if (!cinfo->is_decompressor) {
+    jpegli::DestroyEncodeThreadPool(
+        reinterpret_cast<j_compress_ptr>(cinfo)->master);
+  }
   for (int pool_id = 0; pool_id < JPOOL_NUMPOOLS; ++pool_id) {
     if (pool_id == JPOOL_PERMANENT) continue;
     (*cinfo->mem->free_pool)(cinfo, pool_id);
@@ -26,6 +56,10 @@ void jpegli_abort(j_common_ptr cinfo) {
 
 void jpegli_destroy(j_common_ptr cinfo) {
   if (cinfo->mem == nullptr) return;
+  if (!cinfo->is_decompressor) {
+    jpegli::DestroyEncodeThreadPool(
+        reinterpret_cast<j_compress_ptr>(cinfo)->master);
+  }
   (*cinfo->mem->self_destruct)(cinfo);
   if (cinfo->is_decompressor) {
     cinfo->global_state = jpegli::kDecNull;

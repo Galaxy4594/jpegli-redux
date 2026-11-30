@@ -1453,15 +1453,19 @@ void OptimizeProgressiveScanScript(j_compress_ptr cinfo) {
     st.ref_costs.assign(st.ref_scans.size(), 0);
   }
 
-  const unsigned hw_threads = std::thread::hardware_concurrency();
-  const size_t num_threads =
-      (total_all_blocks >= 4096 && hw_threads > 1)
-          ? std::min<size_t>(hw_threads, 12)
-          : 1;
-  ScopedThreadPool pool(num_threads);
+  ScopedThreadPool* pool_ptr = (total_all_blocks >= 4096)
+                                   ? GetOrCreateEncodeThreadPool(cinfo, 12)
+                                   : nullptr;
+  auto run_parallel = [&](auto&& fn) {
+    if (pool_ptr && pool_ptr->NumThreads() > 1) {
+      pool_ptr->Run(std::forward<decltype(fn)>(fn));
+    } else {
+      fn(0, 1);
+    }
+  };
 
   // Phase 1: Prepare AC bitmasks/bit-lengths in parallel across rows.
-  pool.Run([&](size_t tid, size_t nt) {
+  run_parallel([&](size_t tid, size_t nt) {
     for (int c = 0; c < ncomp; ++c) {
       const jpeg_component_info* comp = &cinfo->comp_info[c];
       const JDIMENSION h = comp->height_in_blocks;
@@ -1496,7 +1500,7 @@ void OptimizeProgressiveScanScript(j_compress_ptr cinfo) {
     }
   }
   std::atomic<size_t> next_task(0);
-  pool.Run([&](size_t /*tid*/, size_t /*nt*/) {
+  run_parallel([&](size_t /*tid*/, size_t /*nt*/) {
     for (;;) {
       size_t idx = next_task.fetch_add(1, std::memory_order_relaxed);
       if (idx >= tasks.size()) break;

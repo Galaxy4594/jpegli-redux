@@ -525,13 +525,10 @@ void AllocateBuffers(j_compress_ptr cinfo) {
     }
   }
   if (m->use_sharpyuv) {
-    // target_y (0) and best_y (1) span the full iMCU height; lin_r/g/b (2..4)
-    // and up_cb/cr (5..6) are reused 2 rows at a time to stay L1/L2-resident.
-    for (int i = 0; i < 2; ++i) {
+    // target_y (0), best_y (1), lin_r/g/b (2..4), and up_cb/cr (5..6) span
+    // iMCU_height so parallel workers each own disjoint 2-row L2-hot slices.
+    for (int i = 0; i < 7; ++i) {
       m->sharpyuv_workspace[i].Allocate(cinfo, iMCU_height, xsize_full);
-    }
-    for (int i = 2; i < 7; ++i) {
-      m->sharpyuv_workspace[i].Allocate(cinfo, 2, xsize_full);
     }
     for (int i = 7; i < 13; ++i) {
       // Allocate 2 extra halo rows (1 above, 1 below) for best_cb/best_cr
