@@ -40,60 +40,45 @@ void ComputeTokensSequential(const coeff_t* block, int last_dc, int dc_ctx,
                                        tokens_ptr);
 }
 
-// NOLINTNEXTLINE(google-readability-namespace-comments)
-}  // namespace HWY_NAMESPACE
-}  // namespace jpegli
-HWY_AFTER_NAMESPACE();
-
-#if HWY_ONCE
-namespace jpegli {
-
-size_t MaxNumTokensPerMCURow(j_compress_ptr cinfo) {
-  int MCUs_per_row = DivCeil(cinfo->image_width, 8 * cinfo->max_h_samp_factor);
-  size_t blocks_per_mcu = 0;
-  for (int c = 0; c < cinfo->num_components; ++c) {
-    jpeg_component_info* comp = &cinfo->comp_info[c];
-    blocks_per_mcu +=
-        static_cast<size_t>(comp->h_samp_factor) * comp->v_samp_factor;
-  }
-  return kDCTBlockSize * blocks_per_mcu * MCUs_per_row;
+HWY_INLINE int TrailingZeros64Fast(uint64_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  unsigned long idx;
+  _BitScanForward64(&idx, v);
+  return static_cast<int>(idx);
+#else
+  return __builtin_ctzll(v);
+#endif
 }
 
-size_t EstimateNumTokens(j_compress_ptr cinfo, size_t mcu_y, size_t ysize_mcus,
-                         size_t num_tokens, size_t max_per_row) {
-  size_t estimate;
-  if (mcu_y == 0) {
-    estimate = 16 * max_per_row;
-  } else {
-    estimate = (4 * ysize_mcus * num_tokens) / (3 * mcu_y);
-  }
-  size_t mcus_left = ysize_mcus - mcu_y;
-  return std::min(mcus_left * max_per_row,
-                  std::max(max_per_row, estimate - num_tokens));
+HWY_INLINE int PopCount64Fast(uint64_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  return static_cast<int>(__popcnt64(v));
+#else
+  return __builtin_popcountll(v);
+#endif
 }
 
-namespace {
-HWY_EXPORT(ComputeTokensSequential);
-
-void TokenizeProgressiveDC(const coeff_t* coeffs, int context, int Al,
-                           coeff_t* last_dc_coeff, Token** next_token) {
-  coeff_t temp2;
-  coeff_t temp;
-  temp2 = coeffs[0] >> Al;
-  temp = temp2 - *last_dc_coeff;
-  *last_dc_coeff = temp2;
-  temp2 = temp;
-  if (temp < 0) {
-    temp = -temp;
-    temp2--;
+HWY_INLINE void ComputeACMasksSIMD(const coeff_t* block, int al,
+                                   uint64_t* nz_any_out, uint64_t* nz_cur_out) {
+  const HWY_CAPPED(int16_t, 16) d16;
+  const size_t N = Lanes(d16);
+  const auto zero = Zero(d16);
+  const auto thresh = Set(d16, static_cast<int16_t>(1 << al));
+  uint64_t nz_any = 0;
+  uint64_t nz_cur = 0;
+  for (size_t k = 0; k < DCTSIZE2; k += N) {
+    const auto v = LoadU(d16, block + k);
+    nz_any |= BitsFromMask(d16, Ne(v, zero)) << k;
+    if (al > 0) {
+      nz_cur |= BitsFromMask(d16, Ge(Abs(v), thresh)) << k;
+    }
   }
-  int nbits = (temp == 0) ? 0 : (jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1);
-  int bits = temp2 & ((1 << nbits) - 1);
-  *(*next_token)++ = Token(context, nbits, bits);
+  *nz_any_out = nz_any;
+  *nz_cur_out = (al > 0) ? nz_cur : nz_any;
 }
 
-void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
-                               int context, ScanTokenInfo* sti) {
+void TokenizeACProgressiveScanSIMD(j_compress_ptr cinfo, int scan_index,
+                                   int context, ScanTokenInfo* sti) {
   jpeg_comp_master* m = cinfo->master;
   const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
   const int comp_idx = scan_info->component_index[0];
@@ -101,6 +86,8 @@ void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
   const int Al = scan_info->Al;
   const int Ss = scan_info->Ss;
   const int Se = scan_info->Se;
+  const uint64_t band =
+      (~uint64_t{0} << Ss) & (~uint64_t{0} >> (63 - Se));
   const size_t restart_interval = sti->restart_interval;
   int restarts_to_go = restart_interval;
   size_t num_blocks =
@@ -146,17 +133,19 @@ void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
         restarts_to_go = restart_interval;
       }
       const coeff_t* block = &blocks[0][bx][0];
-      coeff_t temp2;
-      coeff_t temp;
-      int r = 0;
+      uint64_t nz_any = 0, nz_cur = 0;
+      ComputeACMasksSIMD(block, Al, &nz_any, &nz_cur);
+      uint64_t nz = nz_cur & band;
+      int num_future_nzeros =
+          (Al > 0) ? PopCount64Fast((nz_any & ~nz_cur) & band) : 0;
       int num_nzeros = 0;
-      int num_future_nzeros = 0;
-      for (int k = Ss; k <= Se; ++k) {
-        temp = block[k];
-        if (temp == 0) {
-          r++;
-          continue;
-        }
+      int next_k = Ss;
+      while (nz != 0) {
+        int k = TrailingZeros64Fast(nz);
+        nz &= nz - 1;
+        int r = k - next_k;
+        coeff_t temp = block[k];
+        coeff_t temp2;
         if (temp < 0) {
           temp = -temp;
           temp >>= Al;
@@ -164,11 +153,6 @@ void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
         } else {
           temp >>= Al;
           temp2 = temp;
-        }
-        if (temp == 0) {
-          r++;
-          num_future_nzeros++;
-          continue;
         }
         if (eob_run > 0) emit_eob_run();
         while (r > 15) {
@@ -179,9 +163,9 @@ void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
         int symbol = (r << 4u) + nbits;
         *m->next_token++ = Token(context, symbol, temp2 & ((1 << nbits) - 1));
         ++num_nzeros;
-        r = 0;
+        next_k = k + 1;
       }
-      if (r > 0) {
+      if (next_k <= Se) {
         ++eob_run;
         if (eob_run == 0x7FFF) emit_eob_run();
       }
@@ -199,8 +183,8 @@ void TokenizeACProgressiveScan(j_compress_ptr cinfo, int scan_index,
   sti->restarts[restart_idx++] = m->total_num_tokens + ta->num_tokens;
 }
 
-void TokenizeACRefinementScan(j_compress_ptr cinfo, int scan_index,
-                              ScanTokenInfo* sti) {
+void TokenizeACRefinementScanSIMD(j_compress_ptr cinfo, int scan_index,
+                                  ScanTokenInfo* sti) {
   jpeg_comp_master* m = cinfo->master;
   const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
   const int comp_idx = scan_info->component_index[0];
@@ -208,6 +192,8 @@ void TokenizeACRefinementScan(j_compress_ptr cinfo, int scan_index,
   const int Al = scan_info->Al;
   const int Ss = scan_info->Ss;
   const int Se = scan_info->Se;
+  const uint64_t band =
+      (~uint64_t{0} << Ss) & (~uint64_t{0} >> (63 - Se));
   const size_t restart_interval = sti->restart_interval;
   int restarts_to_go = restart_interval;
   RefToken token;
@@ -238,24 +224,24 @@ void TokenizeACRefinementScan(j_compress_ptr cinfo, int scan_index,
         eob_run = eob_refbits = 0;
       }
       const coeff_t* block = &blocks[0][bx][0];
+      uint64_t nz_any = 0, nz_cur = 0;
+      ComputeACMasksSIMD(block, Al, &nz_any, &nz_cur);
+      uint64_t nz = nz_cur & band;
       int num_eob_refinement_bits = 0;
       int num_refinement_bits = 0;
       int num_nzeros = 0;
       int r = 0;
-      for (int k = Ss; k <= Se; ++k) {
+      int next_k = Ss;
+      while (nz != 0) {
+        int k = TrailingZeros64Fast(nz);
+        nz &= nz - 1;
+        r += k - next_k;
+        next_k = k + 1;
         int absval = block[k];
-        if (absval == 0) {
-          r++;
-          continue;
-        }
         const int mask = absval >> (8 * sizeof(int) - 1);
         absval += mask;
         absval ^= mask;
         absval >>= Al;
-        if (absval == 0) {
-          r++;
-          continue;
-        }
         while (r > 15) {
           token.symbol = 0xf0;
           token.refbits = num_refinement_bits;
@@ -280,6 +266,7 @@ void TokenizeACRefinementScan(j_compress_ptr cinfo, int scan_index,
         next_eob_token = next_token;
         eob_run = eob_refbits = 0;
       }
+      r += (Se + 1) - next_k;
       if (r > 0 || num_eob_refinement_bits + num_refinement_bits > 0) {
         ++eob_run;
         eob_refbits += num_eob_refinement_bits + num_refinement_bits;
@@ -317,14 +304,74 @@ void TokenizeACRefinementScan(j_compress_ptr cinfo, int scan_index,
   m->next_refinement_bit = next_ref_bit;
 }
 
+// NOLINTNEXTLINE(google-readability-namespace-comments)
+}  // namespace HWY_NAMESPACE
+}  // namespace jpegli
+HWY_AFTER_NAMESPACE();
+
+#if HWY_ONCE
+namespace jpegli {
+
+size_t MaxNumTokensPerMCURow(j_compress_ptr cinfo) {
+  int MCUs_per_row = DivCeil(cinfo->image_width, 8 * cinfo->max_h_samp_factor);
+  size_t blocks_per_mcu = 0;
+  for (int c = 0; c < cinfo->num_components; ++c) {
+    jpeg_component_info* comp = &cinfo->comp_info[c];
+    blocks_per_mcu +=
+        static_cast<size_t>(comp->h_samp_factor) * comp->v_samp_factor;
+  }
+  return kDCTBlockSize * blocks_per_mcu * MCUs_per_row;
+}
+
+size_t EstimateNumTokens(j_compress_ptr cinfo, size_t mcu_y, size_t ysize_mcus,
+                         size_t num_tokens, size_t max_per_row) {
+  size_t estimate;
+  if (mcu_y == 0) {
+    estimate = 4 * max_per_row;
+  } else {
+    estimate = static_cast<size_t>(
+        (4ULL * static_cast<uint64_t>(ysize_mcus) * num_tokens) /
+        (3ULL * mcu_y));
+  }
+  size_t mcus_left = ysize_mcus - mcu_y;
+  return std::min(
+      mcus_left * max_per_row,
+      std::max(max_per_row,
+               estimate > num_tokens ? estimate - num_tokens : max_per_row));
+}
+
+namespace {
+HWY_EXPORT(ComputeTokensSequential);
+HWY_EXPORT(TokenizeACProgressiveScanSIMD);
+HWY_EXPORT(TokenizeACRefinementScanSIMD);
+
+void TokenizeProgressiveDC(const coeff_t* coeffs, int context, int Al,
+                           coeff_t* last_dc_coeff, Token** next_token) {
+  coeff_t temp2;
+  coeff_t temp;
+  temp2 = coeffs[0] >> Al;
+  temp = temp2 - *last_dc_coeff;
+  *last_dc_coeff = temp2;
+  temp2 = temp;
+  if (temp < 0) {
+    temp = -temp;
+    temp2--;
+  }
+  int nbits = (temp == 0) ? 0 : (jpegli::FloorLog2Nonzero<uint32_t>(temp) + 1);
+  int bits = temp2 & ((1 << nbits) - 1);
+  *(*next_token)++ = Token(context, nbits, bits);
+}
+
 void TokenizeScan(j_compress_ptr cinfo, size_t scan_index, int ac_ctx_offset,
                   ScanTokenInfo* sti) {
   const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
   if (scan_info->Ss > 0) {
     if (scan_info->Ah == 0) {
-      TokenizeACProgressiveScan(cinfo, scan_index, ac_ctx_offset, sti);
+      HWY_DYNAMIC_DISPATCH(TokenizeACProgressiveScanSIMD)
+      (cinfo, scan_index, ac_ctx_offset, sti);
     } else {
-      TokenizeACRefinementScan(cinfo, scan_index, sti);
+      HWY_DYNAMIC_DISPATCH(TokenizeACRefinementScanSIMD)
+      (cinfo, scan_index, sti);
     }
     return;
   }

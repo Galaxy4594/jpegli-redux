@@ -263,6 +263,7 @@ void QuantizeBlock(const float* dct, const float* qmc, float aq_strength,
 
   HWY_ALIGN float qval[DCTSIZE2];
   auto energy_vec = Zero(d);
+  uint64_t nz_nat = 0;
   for (size_t k = 0; k < DCTSIZE2; k += Lanes(d)) {
     const auto val = Load(d, dct + k);
     const auto q = Load(d, qmc + k);
@@ -271,9 +272,12 @@ void QuantizeBlock(const float* dct, const float* qmc, float aq_strength,
     energy_vec = Add(energy_vec, Mul(qv, qv));
     const auto zb_offset = Load(d, zero_bias_offset + k);
     const auto nzero_mask = Ge(Abs(qv), zb_offset);
+    nz_nat |= BitsFromMask(d, nzero_mask) << k;
     const auto ival = ConvertTo(di, IfThenElseZero(nzero_mask, Round(qv)));
     StoreQuantizedValue(ival, block + k);
   }
+  // Fast exit on DC-only blocks (skips horizontal reduction and 63-step scan).
+  if ((nz_nat & ~uint64_t{1}) == 0) return;
 
   // Total Block AC Energy Protection:
   // Compute sum of squared AC coefficients sum_{k=1..63} |qval_k|^2
@@ -291,6 +295,7 @@ void QuantizeBlock(const float* dct, const float* qmc, float aq_strength,
       break;
     }
   }
+  if (last_z == 0) return;
 
   // In shadow/dark regions (dct[0] < 45), human contrast sensitivity to blockiness
   // and contouring is high (Weber-Fechner effect in low light). Scale down
@@ -324,13 +329,21 @@ void QuantizeBlock(const float* dct, const float* qmc, float aq_strength,
     aggr_threshold = std::min(aggr_threshold, max_deadzone);
 
     if (wasserstein_quant) {
-      int u = k / 8;
-      int v = k % 8;
-      // Sobolev H^-1 transport weight: low frequencies have high transport cost
-      float transport_w = 1.0f / std::sqrt(1.0f + 0.15f * (u * u + v * v));
+      // Precomputed Sobolev H^-1 transport weights:
+      // 1.0f / std::sqrt(1.0f + 0.15f * (u * u + v * v)) for u=k/8, v=k%8.
+      static constexpr float kTransportW[DCTSIZE2] = {
+          1.0f, 0.932504833f, 0.790569425f, 0.652328074f, 0.542326152f, 0.458831459f, 0.395284712f, 0.34606427f,
+          0.932504833f, 0.877058029f, 0.755928934f, 0.632455528f, 0.530744851f, 0.451753944f, 0.390732318f, 0.342997164f,
+          0.790569425f, 0.755928934f, 0.674199879f, 0.582222521f, 0.5f, 0.432337672f, 0.377964467f, 0.334263116f,
+          0.652328074f, 0.632455528f, 0.582222521f, 0.519875228f, 0.458831459f, 0.404888153f, 0.359210581f, 0.321080625f,
+          0.542326152f, 0.530744851f, 0.5f, 0.458831459f, 0.415227383f, 0.373978794f, 0.33709994f, 0.304997146f,
+          0.458831459f, 0.451753944f, 0.432337672f, 0.404888153f, 0.373978794f, 0.342997164f, 0.313882411f, 0.287479788f,
+          0.395284712f, 0.390732318f, 0.377964467f, 0.359210581f, 0.33709994f, 0.313882411f, 0.291111261f, 0.269679934f,
+          0.34606427f, 0.342997164f, 0.334263116f, 0.321080625f, 0.304997146f, 0.287479788f, 0.269679934f, 0.252377212f,
+      };
       // Tighter deadzone threshold for low frequencies; scale up strength in darker blocks
       float transport_scale = 0.35f + 0.40f * darkness;
-      aggr_threshold *= (1.0f - transport_scale * transport_w);
+      aggr_threshold *= (1.0f - transport_scale * kTransportW[k]);
 
       // Energy mass conservation: if removing this coefficient drops total AC energy
       // below the floor, preserve it to prevent texture/gradient flattening.

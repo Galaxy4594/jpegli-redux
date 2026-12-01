@@ -196,12 +196,33 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
                                   m->energy_based_rdoq, m->wasserstein_quant,
                                   m->dct_buffer, block);
           if (kMode == kStreamingModeCoefficients) {
-            JCOEF* cblock = &blocks[c][iy][bx][0];
-            for (int k = 0; k < DCTSIZE2; ++k) {
-              int32_t v = block[kJPEGNaturalOrder[k]];
-              cblock[k] = static_cast<JCOEF>(
-                  std::max<int32_t>(-32767, std::min<int32_t>(32767, v)));
+            JCOEF* JPEGLI_RESTRICT cblock = &blocks[c][iy][bx][0];
+            HWY_ALIGN JCOEF t[DCTSIZE2];
+            const HWY_CAPPED(int32_t, 8) d32;
+            const Rebind<int16_t, decltype(d32)> d16;
+            const size_t N32 = Lanes(d32);
+            const auto vmin = Set(d32, -32767);
+            const auto vmax = Set(d32, 32767);
+            for (size_t k = 0; k < DCTSIZE2; k += N32) {
+              auto v = Clamp(LoadU(d32, block + k), vmin, vmax);
+              Store(DemoteTo(d16, v), d16, t + k);
             }
+            cblock[0] = t[0];   cblock[1] = t[1];   cblock[2] = t[8];   cblock[3] = t[16];
+            cblock[4] = t[9];   cblock[5] = t[2];   cblock[6] = t[3];   cblock[7] = t[10];
+            cblock[8] = t[17];  cblock[9] = t[24];  cblock[10] = t[32]; cblock[11] = t[25];
+            cblock[12] = t[18]; cblock[13] = t[11]; cblock[14] = t[4];  cblock[15] = t[5];
+            cblock[16] = t[12]; cblock[17] = t[19]; cblock[18] = t[26]; cblock[19] = t[33];
+            cblock[20] = t[40]; cblock[21] = t[48]; cblock[22] = t[41]; cblock[23] = t[34];
+            cblock[24] = t[27]; cblock[25] = t[20]; cblock[26] = t[13]; cblock[27] = t[6];
+            cblock[28] = t[7];  cblock[29] = t[14]; cblock[30] = t[21]; cblock[31] = t[28];
+            cblock[32] = t[35]; cblock[33] = t[42]; cblock[34] = t[49]; cblock[35] = t[56];
+            cblock[36] = t[57]; cblock[37] = t[50]; cblock[38] = t[43]; cblock[39] = t[36];
+            cblock[40] = t[29]; cblock[41] = t[22]; cblock[42] = t[15]; cblock[43] = t[23];
+            cblock[44] = t[30]; cblock[45] = t[37]; cblock[46] = t[44]; cblock[47] = t[51];
+            cblock[48] = t[58]; cblock[49] = t[59]; cblock[50] = t[52]; cblock[51] = t[45];
+            cblock[52] = t[38]; cblock[53] = t[31]; cblock[54] = t[39]; cblock[55] = t[46];
+            cblock[56] = t[53]; cblock[57] = t[60]; cblock[58] = t[61]; cblock[59] = t[54];
+            cblock[60] = t[47]; cblock[61] = t[55]; cblock[62] = t[62]; cblock[63] = t[63];
           }
           block[0] -= last_dc_coeff[c];
           last_dc_coeff[c] += block[0];
