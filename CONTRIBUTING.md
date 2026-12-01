@@ -1,4 +1,4 @@
-# Contributing to jpegli
+# Contributing to jpegli-redux
 
 ## Contributing with bug reports
 
@@ -6,51 +6,25 @@ We welcome suggestions, feature requests and bug reports. Before opening a new
 issue please take a look if there is already an existing one in the following
 link:
 
- *  https://github.com/google/jpegli/issues
+ *  https://github.com/Galaxy4594/jpegli-redux/issues
 
 ## Contributing with patches and Pull Requests
 
-We'd love to accept your contributions to the jpegli Project. Please read
-through this section before sending a Pull Request.
-
-### Contributor License Agreements
-
-Our project is open source under the terms outlined in the [LICENSE](LICENSE)
-and [PATENTS](PATENTS) files. Before we can accept your contributions, even for
-small changes, there are just a few small guidelines you need to follow:
-
-Please fill out either the individual or corporate Contributor License Agreement
-(CLA) with Google. Jpegli Project is an an effort by multiple individuals and
-companies, including the initial contributors Cloudinary and Google, but Google
-is the legal entity in charge of receiving these CLA and relicensing this
-software:
-
-  * If you are an individual writing original source code and you're sure you
-  own the intellectual property, then you'll need to sign an [individual
-  CLA](https://code.google.com/legal/individual-cla-v1.0.html).
-
-  * If you work for a company that wants to allow you to contribute your work,
-  then you'll need to sign a [corporate
-  CLA](https://code.google.com/legal/corporate-cla-v1.0.html).
-
-Follow either of the two links above to access the appropriate CLA and
-instructions for how to sign and return it. Once we receive it, we'll be able
-to accept your pull requests.
-
-***NOTE***: Only original source code from you and other people that have signed
-the CLA can be accepted into the main repository.
+We'd love to accept your contributions to jpegli-redux. Please read through this
+section before sending a Pull Request.
 
 ### License
 
-Contributions are licensed under the project's [LICENSE](LICENSE). Each new
-file must include the following header when possible, with comment style adapted
-to the language as needed:
+Contributions are licensed under the project's [LICENSE](LICENSE) (BSD-3-Clause)
+and [PATENTS](PATENTS) files. Each new source file must include the following
+header when possible, with comment style adapted to the language as needed:
 
 ```
-// Copyright (c) the Jpegli Project Authors. All rights reserved.
+// Copyright (c) the JPEG XL Project Authors.
 //
 // Use of this source code is governed by a BSD-style
-// license that can be found in the LICENSE file.
+// license that can be found in the LICENSE file or at
+// https://developers.google.com/open-source/licenses/bsd
 ```
 
 ### Code Reviews
@@ -110,8 +84,6 @@ information on using pull requests.
   testing](doc/building_and_testing.md) for more details.
 
 ### Contributing checklist.
-
-  * Sign the CLA (only needed once per user, see above).
 
   * AUTHORS: You can add your name to the [AUTHORS](AUTHORS) file.
 

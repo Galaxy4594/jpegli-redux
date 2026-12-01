@@ -1,4 +1,10 @@
-jpegli (0.1.0) unstable; urgency=medium
+jpegli-redux (0.2.0) unstable; urgency=medium
+
+  * Bump jpegli-redux version to 0.2.0.
+
+ -- Galaxy4594 <164440799+Galaxy4594@users.noreply.github.com>  Tue, 01 Dec 2026 11:28:45 +0000
+
+jpegli-redux (0.1.0) unstable; urgency=medium
 
   * Initial release.
 

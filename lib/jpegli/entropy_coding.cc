@@ -43,8 +43,18 @@ void ComputeTokensSequential(const coeff_t* block, int last_dc, int dc_ctx,
 HWY_INLINE int TrailingZeros64Fast(uint64_t v) {
 #if defined(_MSC_VER) && !defined(__clang__)
   unsigned long idx;
+#if defined(_M_X64) || defined(_M_ARM64)
   _BitScanForward64(&idx, v);
   return static_cast<int>(idx);
+#else
+  const uint32_t lo = static_cast<uint32_t>(v);
+  if (lo != 0) {
+    _BitScanForward(&idx, lo);
+    return static_cast<int>(idx);
+  }
+  _BitScanForward(&idx, static_cast<uint32_t>(v >> 32));
+  return 32 + static_cast<int>(idx);
+#endif
 #else
   return __builtin_ctzll(v);
 #endif
@@ -52,7 +62,17 @@ HWY_INLINE int TrailingZeros64Fast(uint64_t v) {
 
 HWY_INLINE int PopCount64Fast(uint64_t v) {
 #if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64) && defined(__AVX__)
   return static_cast<int>(__popcnt64(v));
+#elif defined(_M_IX86) && defined(__AVX__)
+  return static_cast<int>(__popcnt(static_cast<uint32_t>(v)) +
+                          __popcnt(static_cast<uint32_t>(v >> 32)));
+#else
+  v -= (v >> 1) & 0x5555555555555555ULL;
+  v = ((v >> 2) & 0x3333333333333333ULL) + (v & 0x3333333333333333ULL);
+  v = ((v >> 4) + v) & 0x0F0F0F0F0F0F0F0FULL;
+  return static_cast<int>((v * 0x0101010101010101ULL) >> 56);
+#endif
 #else
   return __builtin_popcountll(v);
 #endif

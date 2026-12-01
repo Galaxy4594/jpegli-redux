@@ -237,7 +237,7 @@ libjpegli_jpegli_wrapper_sources = [
 
 libjpegli_major_version = 0
 
-libjpegli_minor_version = 12
+libjpegli_minor_version = 2
 
 libjpegli_patch_version = 0
 

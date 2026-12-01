@@ -197,8 +197,19 @@ void ComputeTokensForBlock(const T* block, int last_dc, int dc_ctx, int ac_ctx,
     while (nz != 0) {
 #if defined(_MSC_VER) && !defined(__clang__)
       unsigned long k_ul;
+#if defined(_M_X64) || defined(_M_ARM64)
       _BitScanForward64(&k_ul, nz);
       int k = static_cast<int>(k_ul);
+#else
+      int k;
+      if (static_cast<uint32_t>(nz) != 0) {
+        _BitScanForward(&k_ul, static_cast<uint32_t>(nz));
+        k = static_cast<int>(k_ul);
+      } else {
+        _BitScanForward(&k_ul, static_cast<uint32_t>(nz >> 32));
+        k = 32 + static_cast<int>(k_ul);
+      }
+#endif
 #else
       int k = __builtin_ctzll(nz);
 #endif

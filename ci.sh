@@ -1409,8 +1409,8 @@ cmd_debian_build() {
   local srcpkg="${1:-}"
 
   case "${srcpkg}" in
-    jpegli)
-      build_debian_pkg "${MYDIR}" "jpegli"
+    jpegli-redux|jpegli)
+      build_debian_pkg "${MYDIR}" "jpegli-redux"
       ;;
     highway)
       build_debian_pkg "${MYDIR}/third_party/highway" "highway" "${HWY_PKG_OPTIONS}"
@@ -1474,7 +1474,7 @@ cmd_bump_version() {
   DEBCHANGE_RELEASE_HEURISTIC=log dch -M --distribution unstable --release ''
   DEBCHANGE_RELEASE_HEURISTIC=log dch -M \
     --newversion "${newver}" \
-    "Bump JPEGLI version to ${newver}."
+    "Bump jpegli-redux version to ${newver}."
 }
 
 # Check that the AUTHORS file contains the email of the committer.

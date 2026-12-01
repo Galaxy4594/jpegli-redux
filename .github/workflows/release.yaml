@@ -90,14 +90,14 @@ jobs:
       run: |
         ROOT=`pwd`
         cd build
-        tarlz -9cvf ${ROOT}/jpegli-linux-x86_64-static.tar.lz \
+        tarlz -9cvf ${ROOT}/jpegli-redux-linux-x86_64-static.tar.lz \
           LICENSE* tools/{cjpegli,djpegli}
 
     - name: Upload artifacts
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
-        name: jpegli-linux-x86_64-static
-        path: jpegli-linux-x86_64-static.tar.lz
+        name: jpegli-redux-linux-x86_64-static
+        path: jpegli-redux-linux-x86_64-static.tar.lz
         archive: false
 
 
@@ -130,7 +130,7 @@ jobs:
       id: 'env'
       run: |
         matrix_os=${{ matrix.os }}
-        artifact_name="jpegli-debs-amd64-${matrix_os/:/-}"
+        artifact_name="jpegli-redux-debs-amd64-${matrix_os/:/-}"
         echo ${artifact_name}
         echo "artifact_name=${artifact_name}" >> $GITHUB_OUTPUT
 
@@ -196,10 +196,10 @@ jobs:
         ./ci.sh debian_build highway
         dpkg -i build/debs/libhwy-dev_*_amd64.deb
 
-    - name: Build libjpegli
+    - name: Build jpegli-redux
       run: |
         apt build-dep -y .
-        EXCLUDE_DEBIAN_PACKAGES="${{ matrix.exclude_debian_packages || '' }}" ./ci.sh debian_build jpegli
+        EXCLUDE_DEBIAN_PACKAGES="${{ matrix.exclude_debian_packages || '' }}" ./ci.sh debian_build jpegli-redux
 
     - name: Stats
       run: |
@@ -352,17 +352,17 @@ jobs:
       shell: 'bash'
       if: matrix.upload != 'OFF'
       run: |
-        7z -mx=9 -mfb=273 a jpegli-${{matrix.triplet}}.7z ${PREFIX}/bin/* ${PREFIX}/lib/*
-        7z -mm=Deflate64 -mfb=257 -mpass=15 -mtp=2 a jpegli-${{matrix.triplet}}.zip ${PREFIX}/bin/* ${PREFIX}/lib/*
+        7z -mx=9 -mfb=273 a jpegli-redux-${{matrix.triplet}}.7z ${PREFIX}/bin/* ${PREFIX}/lib/*
+        7z -mm=Deflate64 -mfb=257 -mpass=15 -mtp=2 a jpegli-redux-${{matrix.triplet}}.zip ${PREFIX}/bin/* ${PREFIX}/lib/*
 
     - name: Upload release
       if: matrix.upload != 'OFF'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
-        name: jpegli-${{matrix.triplet}}
+        name: jpegli-redux-${{matrix.triplet}}
         path: |
-          jpegli-${{matrix.triplet}}.7z
-          jpegli-${{matrix.triplet}}.zip
+          jpegli-redux-${{matrix.triplet}}.7z
+          jpegli-redux-${{matrix.triplet}}.zip
         compression-level: 0
 
 

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "lib/base/compiler_specific.h"
+#include "lib/base/printf_macros.h"
 #include "lib/jpegli/bit_writer.h"
 #include "lib/jpegli/common.h"
 #include "lib/jpegli/common_internal.h"
@@ -200,7 +201,7 @@ void EncodeDHT(j_compress_ptr cinfo, size_t offset, size_t num) {
     // Special case: empty DHT marker
     if (total_count == 0) break;
     if (total_count > kJpegHuffmanAlphabetSize) {
-      JPEGLI_ERROR("Invalid Huffman table symbol count %zu", total_count);
+      JPEGLI_ERROR("Invalid Huffman table symbol count %" PRIuS, total_count);
     }
     marker_len += total_count + kJpegHuffmanMaxBitLength + 1;
   }

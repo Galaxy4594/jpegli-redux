@@ -205,8 +205,8 @@ test_version() {
     return 1
   fi
   local pkg_version=$(head -n 1 debian/changelog)
-  # Get only the part between the first "jpegli (" and the following ")".
-  pkg_version="${pkg_version#jpegli (}"
+  # Get only the part between the first "jpegli-redux (" and the following ")".
+  pkg_version="${pkg_version#jpegli-redux (}"
   pkg_version="${pkg_version%%)*}"
   if [[ -z "${pkg_version}" ]]; then
     echo "Couldn't parse version from debian package" >&2

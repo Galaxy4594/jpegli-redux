@@ -1,5 +1,5 @@
-Source: jpegli
-Maintainer: JPEG XL Maintainers <jpegxl@google.com>
+Source: jpegli-redux
+Maintainer: Galaxy4594 <164440799+Galaxy4594@users.noreply.github.com>
 Section: misc
 Priority: optional
 Standards-Version: 3.9.8
@@ -18,7 +18,7 @@ Build-Depends:
  pkg-config,
  xdg-utils,
  xmlto,
-Homepage: https://github.com/google/jpegli
+Homepage: https://github.com/Galaxy4594/jpegli-redux
 Rules-Requires-Root: no
 
 Package: jpegli
