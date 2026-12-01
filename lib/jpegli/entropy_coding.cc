@@ -119,9 +119,10 @@ void TokenizeACProgressiveScanSIMD(j_compress_ptr cinfo, int scan_index,
         ++m->cur_token_array;
         ta = &m->token_arrays[m->cur_token_array];
       }
+      size_t scan_tokens = m->total_num_tokens - sti->token_offset;
       m->num_tokens =
           EstimateNumTokens(cinfo, by, comp->height_in_blocks,
-                            m->total_num_tokens, max_tokens_per_row);
+                            scan_tokens, max_tokens_per_row);
       ta->tokens = Allocate<Token>(cinfo, m->num_tokens, JPOOL_IMAGE);
       m->next_token = ta->tokens;
     }
@@ -430,9 +431,10 @@ void TokenizeScan(j_compress_ptr cinfo, size_t scan_index, int ac_ctx_offset,
           ++m->cur_token_array;
           ta = &m->token_arrays[m->cur_token_array];
         }
+        size_t scan_tokens = m->total_num_tokens - sti->token_offset;
         m->num_tokens =
             EstimateNumTokens(cinfo, mcu_y, sti->MCU_rows_in_scan,
-                              m->total_num_tokens, max_tokens_per_mcu_row);
+                              scan_tokens, max_tokens_per_mcu_row);
         ta->tokens = Allocate<Token>(cinfo, m->num_tokens, JPOOL_IMAGE);
         m->next_token = ta->tokens;
       }

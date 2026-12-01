@@ -582,14 +582,21 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
         jpegli_write_scanlines(&cinfo, row, 1);
       }
     } else {
-      row_bytes.resize(image.stride);
       if (cinfo.num_components == static_cast<int>(image.format.num_channels)) {
-        for (size_t y = 0; y < info.ysize; ++y) {
-          memcpy(row_bytes.data(), pixels + y * image.stride, image.stride);
-          JSAMPROW row[] = {row_bytes.data()};
-          jpegli_write_scanlines(&cinfo, row, 1);
+        const size_t batch =
+            static_cast<size_t>(DCTSIZE) * cinfo.max_v_samp_factor;
+        JSAMPROW row_ptrs[DCTSIZE * MAX_SAMP_FACTOR];
+        size_t y = 0;
+        while (y < info.ysize) {
+          size_t n = std::min(batch, info.ysize - y);
+          for (size_t k = 0; k < n; ++k) {
+            row_ptrs[k] = const_cast<JSAMPROW>(pixels + (y + k) * image.stride);
+          }
+          y += jpegli_write_scanlines(&cinfo, row_ptrs,
+                                      static_cast<JDIMENSION>(n));
         }
       } else {
+        row_bytes.resize(image.stride);
         for (size_t y = 0; y < info.ysize; ++y) {
           JPEGLI_RETURN_IF_ERROR(
               PackedImage::ValidateDataType(image.format.data_type));
