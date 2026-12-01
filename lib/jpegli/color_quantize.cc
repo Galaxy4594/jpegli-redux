@@ -233,7 +233,7 @@ constexpr size_t kMaxColors = 256;
 // to a unique integer index assigned to the different colors in order of
 // appearance in the image.  Return the number of unique colors found.
 // The colors are pre-quantized to 3 * 6 bits precision.
-int BuildRGBColorIndex(const uint8_t* const image, int const num_pixels,
+int BuildRGBColorIndex(const uint8_t* const image, size_t const num_pixels,
                        int* const count, uint8_t* const red,
                        uint8_t* const green, uint8_t* const blue) {
   // Impossible because RGB are in the low 24 bits, and the upper 8 bits is 0.
@@ -243,21 +243,25 @@ int BuildRGBColorIndex(const uint8_t* const image, int const num_pixels,
   uint32_t prev_pixel = impossible_pixel_value;
   size_t prev_index = 0;
   int n = 0;
-  for (int i = 0; i < num_pixels; ++i) {
+  for (size_t i = 0; i < num_pixels; ++i) {
     // TODO(eustas): what is magic number 2.
     uint8_t r = ((*imagep++) & kColorMask) + 2;
     uint8_t g = ((*imagep++) & kColorMask) + 2;
     uint8_t b = ((*imagep++) & kColorMask) + 2;
     uint32_t pixel = (b << 16) | (g << 8) | r;
     if (pixel == prev_pixel) {
-      count[prev_index]++;
+      if (count[prev_index] < std::numeric_limits<int>::max()) {
+        count[prev_index]++;
+      }
       continue;
     }
     prev_pixel = pixel;
     auto index_map_lookup = index_map.find(pixel);
     if (index_map_lookup != index_map.end()) {
       prev_index = index_map_lookup->second;
-      count[prev_index]++;
+      if (count[prev_index] < std::numeric_limits<int>::max()) {
+        count[prev_index]++;
+      }
       continue;
     }
     index_map[pixel] = n;
@@ -280,7 +284,7 @@ void ChooseColorMap2Pass(j_decompress_ptr cinfo) {
   jpeg_decomp_master* m = cinfo->master;
   const size_t num_pixels =
       static_cast<size_t>(cinfo->output_width) * cinfo->output_height;
-  const int max_color_count = std::max<size_t>(num_pixels, kColorVolume);
+  const size_t max_color_count = std::min<size_t>(num_pixels, kColorVolume);
   const int max_palette_size = cinfo->desired_number_of_colors;
   if (max_palette_size < 1 || max_palette_size > static_cast<int>(kMaxColors)) {
     JPEGLI_ERROR("desired_number_of_colors must be between 1 and %d.",
@@ -305,7 +309,8 @@ void ChooseColorMap2Pass(j_decompress_ptr cinfo) {
   std::vector<bool> in_palette(n, false);
   std::vector<int> center(kMaxColors);
   int k = 0;  // palette size
-  const int count_threshold = (num_pixels * 4) / max_palette_size;
+  const uint64_t count_threshold =
+      (static_cast<uint64_t>(num_pixels) * 4) / max_palette_size;
   static constexpr int kAveragePixelErrorThreshold = 1;
   const int64_t error_threshold = num_pixels * kAveragePixelErrorThreshold;
   int64_t error = 0;  // quantization error
@@ -317,7 +322,8 @@ void ChooseColorMap2Pass(j_decompress_ptr cinfo) {
       max_count = count[i];
       max_count_i = i;
     }
-    if (count[i] > count_threshold) {
+    if (static_cast<uint64_t>(count[i]) > count_threshold &&
+        k < max_palette_size) {
       AddToRGBPalette(red, green, blue, count.data(), i, k++, n, dist.data(),
                       cluster.data(), center.data(), &error);
       in_palette[i] = true;

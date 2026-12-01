@@ -86,8 +86,15 @@ void InitializeImage(j_decompress_ptr cinfo) {
   m->regenerate_inverse_colormap_ = true;
   for (int i = 0; i < kMaxComponents; ++i) {
     m->dither_[i] = nullptr;
+    m->inverse_transform[i] = nullptr;
+    m->raw_width_[i] = 0;
+    m->raw_height_[i] = 0;
+  }
+  for (int i = 0; i < 2 * kMaxComponents; ++i) {
     m->error_row_[i] = nullptr;
   }
+  m->color_transform = nullptr;
+  m->input_buffer_suspended_ = false;
   m->output_passes_done_ = 0;
   m->xoffset_ = 0;
   m->dequant_ = nullptr;
@@ -113,6 +120,8 @@ void InitializeDecompressParams(j_decompress_ptr cinfo) {
   cinfo->enable_2pass_quant = FALSE;
   cinfo->actual_number_of_colors = 0;
   cinfo->colormap = nullptr;
+  cinfo->master->output_data_type_ = JPEGLI_TYPE_UINT8;
+  cinfo->master->swap_endianness_ = false;
 }
 
 void InitProgressMonitor(j_decompress_ptr cinfo, bool coef_only) {
@@ -184,6 +193,9 @@ void BuildHuffmanLookupTable(j_decompress_ptr cinfo, JHUFF_TBL* table,
     counts[i] = count;
     total_count += count;
     space -= count * (1 << (kJpegHuffmanMaxBitLength - i));
+  }
+  if (total_count > static_cast<int>(kJpegHuffmanAlphabetSize)) {
+    JPEGLI_ERROR("Too many Huffman symbols: %d", total_count);
   }
   uint32_t values[kJpegHuffmanAlphabetSize + 1] = {};
   uint8_t values_seen[256] = {0};
@@ -308,6 +320,19 @@ int ConsumeInput(j_decompress_ptr cinfo) {
     return JPEG_SUSPENDED;
   }
   jpeg_source_mgr* src = cinfo->src;
+  if (m->input_buffer_suspended_) {
+    if (src->bytes_in_buffer == 0) {
+      if (!(*cinfo->src->fill_input_buffer)(cinfo)) {
+        return JPEG_SUSPENDED;
+      }
+      if (src->bytes_in_buffer == 0) {
+        JPEGLI_ERROR("Empty input.");
+      }
+    }
+    m->input_buffer_.insert(m->input_buffer_.end(), src->next_input_byte,
+                            src->next_input_byte + src->bytes_in_buffer);
+    m->input_buffer_suspended_ = false;
+  }
   int status;
   for (;;) {
     const uint8_t* data;
@@ -373,14 +398,21 @@ int ConsumeInput(j_decompress_ptr cinfo) {
     if (status != kNeedMoreInput) {
       break;
     }
-    if (m->input_buffer_.empty()) {
+    const bool was_empty = m->input_buffer_.empty();
+    if (was_empty) {
       JPEGLI_DASSERT(m->input_buffer_pos_ == 0);
       m->input_buffer_.assign(src->next_input_byte,
                               src->next_input_byte + src->bytes_in_buffer);
     }
     if (!(*cinfo->src->fill_input_buffer)(cinfo)) {
-      m->input_buffer_.clear();
-      m->input_buffer_pos_ = 0;
+      if (was_empty) {
+        m->input_buffer_.clear();
+        m->input_buffer_pos_ = 0;
+      } else {
+        src->next_input_byte += src->bytes_in_buffer;
+        src->bytes_in_buffer = 0;
+        m->input_buffer_suspended_ = true;
+      }
       return JPEG_SUSPENDED;
     }
     if (src->bytes_in_buffer == 0) {
@@ -529,6 +561,8 @@ void AllocateOutputBuffers(j_decompress_ptr cinfo) {
     size_t cheight =
         static_cast<size_t>(comp.v_samp_factor) * m->scaled_dct_size[c];
     int downsampled_width = output_stride / m->h_factor[c];
+    m->raw_width_[c] =
+        static_cast<size_t>(comp.width_in_blocks) * m->scaled_dct_size[c];
     m->raw_height_[c] =
         static_cast<size_t>(comp.height_in_blocks) * m->scaled_dct_size[c];
     if (m->need_context_rows_) {
@@ -556,7 +590,7 @@ void AllocateOutputBuffers(j_decompress_ptr cinfo) {
       Allocate<int16_t>(cinfo, DCTSIZE2, JPOOL_IMAGE_ALIGNED);
   size_t coeffs_per_block = cinfo->num_components * DCTSIZE2;
   m->nonzeros_ = Allocate<int>(cinfo, coeffs_per_block, JPOOL_IMAGE_ALIGNED);
-  m->sumabs_ = Allocate<int>(cinfo, coeffs_per_block, JPOOL_IMAGE_ALIGNED);
+  m->sumabs_ = Allocate<int64_t>(cinfo, coeffs_per_block, JPOOL_IMAGE_ALIGNED);
   m->biases_ = Allocate<float>(cinfo, coeffs_per_block, JPOOL_IMAGE_ALIGNED);
   m->dequant_ = Allocate<float>(cinfo, coeffs_per_block, JPOOL_IMAGE_ALIGNED);
   memset(m->dequant_, 0, coeffs_per_block * sizeof(float));
@@ -584,7 +618,7 @@ void jpegli_CreateDecompress(j_decompress_ptr cinfo, int version,
   cinfo->global_state = jpegli::kDecStart;
   cinfo->sample_range_limit = nullptr;  // not used
   cinfo->rec_outbuf_height = 1;         // output works with any buffer height
-  cinfo->master = new jpeg_decomp_master;
+  cinfo->master = new jpeg_decomp_master();
   jpeg_decomp_master* m = cinfo->master;
   for (auto& app_marker_parser : m->app_marker_parsers) {
     app_marker_parser = nullptr;
@@ -712,8 +746,14 @@ void jpegli_core_output_dimensions(j_decompress_ptr cinfo) {
     }
   }
   if (cinfo->scale_num != 1 || cinfo->scale_denom != 1) {
+    if (cinfo->scale_num == 0 || cinfo->scale_denom == 0) {
+      JPEGLI_ERROR("Invalid scale factor %u/%u", cinfo->scale_num,
+                   cinfo->scale_denom);
+    }
     int dctsize = 16;
-    while (cinfo->scale_num * DCTSIZE <= cinfo->scale_denom * (dctsize - 1)) {
+    while (dctsize > 1 &&
+           static_cast<uint64_t>(cinfo->scale_num) * DCTSIZE <=
+               static_cast<uint64_t>(cinfo->scale_denom) * (dctsize - 1)) {
       --dctsize;
     }
     m->min_scaled_dct_size = dctsize;
@@ -917,6 +957,9 @@ JDIMENSION jpegli_read_scanlines(j_decompress_ptr cinfo, JSAMPARRAY scanlines,
         "jpegli_read_scanlines: "
         "jpegli_start_decompress() did not finish");
   }
+  if (cinfo->num_components > 0 && m->inverse_transform[0] == nullptr) {
+    JPEGLI_ERROR("jpegli_read_scanlines: decoder not initialized for output");
+  }
   if (cinfo->output_scanline + max_lines > cinfo->output_height) {
     max_lines = cinfo->output_height - cinfo->output_scanline;
   }
@@ -966,11 +1009,26 @@ void jpegli_crop_scanline(j_decompress_ptr cinfo, JDIMENSION* xoffset,
 
 JDIMENSION jpegli_read_raw_data(j_decompress_ptr cinfo, JSAMPIMAGE data,
                                 JDIMENSION max_lines) {
+  jpeg_decomp_master* m = cinfo->master;
   if ((cinfo->global_state != jpegli::kDecProcessScan &&
        cinfo->global_state != jpegli::kDecProcessMarkers) ||
       !cinfo->raw_data_out) {
     JPEGLI_ERROR("jpegli_read_raw_data: unexpected state %d",
                  cinfo->global_state);
+  }
+  if (cinfo->buffered_image) {
+    if (cinfo->output_scan_number == 0) {
+      JPEGLI_ERROR(
+          "jpegli_read_raw_data: "
+          "jpegli_start_output() was not called");
+    }
+  } else if (m->is_multiscan_ && !m->found_eoi_) {
+    JPEGLI_ERROR(
+        "jpegli_read_raw_data: "
+        "jpegli_start_decompress() did not finish");
+  }
+  if (cinfo->num_components > 0 && m->inverse_transform[0] == nullptr) {
+    JPEGLI_ERROR("jpegli_read_raw_data: decoder not initialized for output");
   }
   size_t iMCU_height = cinfo->max_v_samp_factor * DCTSIZE;
   if (max_lines < iMCU_height) {
@@ -991,6 +1049,11 @@ JDIMENSION jpegli_read_raw_data(j_decompress_ptr cinfo, JSAMPIMAGE data,
 
 jvirt_barray_ptr* jpegli_read_coefficients(j_decompress_ptr cinfo) {
   jpeg_decomp_master* m = cinfo->master;
+  if (!cinfo->buffered_image && cinfo->global_state != jpegli::kDecHeaderDone &&
+      cinfo->num_components > 0 && m->inverse_transform[0] != nullptr) {
+    JPEGLI_ERROR("jpegli_read_coefficients: unexpected state %d",
+                 cinfo->global_state);
+  }
   m->streaming_mode_ = false;
   if (!cinfo->buffered_image && cinfo->global_state == jpegli::kDecHeaderDone) {
     jpegli::AllocateCoefficientBuffer(cinfo);
@@ -1062,6 +1125,12 @@ void jpegli_new_colormap(j_decompress_ptr cinfo) {
 
 void jpegli_set_output_format(j_decompress_ptr cinfo, JpegliDataType data_type,
                               JpegliEndianness endianness) {
+  if (cinfo->global_state != jpegli::kDecStart &&
+      cinfo->global_state != jpegli::kDecInHeader &&
+      cinfo->global_state != jpegli::kDecHeaderDone) {
+    JPEGLI_ERROR("jpegli_set_output_format: unexpected state %d",
+                 cinfo->global_state);
+  }
   switch (data_type) {
     case JPEGLI_TYPE_UINT8:
     case JPEGLI_TYPE_UINT16:

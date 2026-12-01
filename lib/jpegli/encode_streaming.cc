@@ -223,9 +223,18 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
             cblock[52] = t[38]; cblock[53] = t[31]; cblock[54] = t[39]; cblock[55] = t[46];
             cblock[56] = t[53]; cblock[57] = t[60]; cblock[58] = t[61]; cblock[59] = t[54];
             cblock[60] = t[47]; cblock[61] = t[55]; cblock[62] = t[62]; cblock[63] = t[63];
+          } else {
+            const HWY_CAPPED(int32_t, 8) d32;
+            const size_t N32 = Lanes(d32);
+            const auto vmin = Set(d32, -32767);
+            const auto vmax = Set(d32, 32767);
+            for (size_t k = 0; k < DCTSIZE2; k += N32) {
+              StoreU(Clamp(LoadU(d32, block + k), vmin, vmax), d32, block + k);
+            }
           }
-          block[0] -= last_dc_coeff[c];
-          last_dc_coeff[c] += block[0];
+          int32_t dc = std::max<int32_t>(-32767, std::min<int32_t>(32767, block[0]));
+          block[0] = dc - last_dc_coeff[c];
+          last_dc_coeff[c] = static_cast<JCOEF>(dc);
           if (kMode == kStreamingModeTokens) {
             ComputeTokensForBlock<int32_t, false>(block, 0, c, c + 4,
                                                   &m->next_token);

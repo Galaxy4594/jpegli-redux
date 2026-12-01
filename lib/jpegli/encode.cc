@@ -258,6 +258,14 @@ void ProcessCompressionParams(j_compress_ptr cinfo) {
       cinfo->num_components > static_cast<int>(kMaxComponents)) {
     JPEGLI_ERROR("Invalid number of components.");
   }
+  if (cinfo->comp_info == nullptr) {
+    JPEGLI_ERROR("Missing component info.");
+  }
+  if (!CheckColorSpaceComponents(cinfo->num_components,
+                                 cinfo->jpeg_color_space)) {
+    JPEGLI_ERROR("Invalid number of components %d for colorspace %d",
+                 cinfo->num_components, cinfo->jpeg_color_space);
+  }
   if (cinfo->data_precision != kJpegPrecision) {
     JPEGLI_ERROR("Invalid data precision");
   }
@@ -884,18 +892,22 @@ void jpegli_set_colorspace(j_compress_ptr cinfo, J_COLOR_SPACE colorspace) {
 }
 
 static void ApplyDistanceHeuristics(j_compress_ptr cinfo, float distance) {
+  if (cinfo->comp_info == nullptr || cinfo->num_components < 1) {
+    return;
+  }
   if (distance >= 1.9f && !(cinfo->master->xyb_mode) &&
       cinfo->jpeg_color_space != JCS_RGB &&
       !cinfo->master->chroma_subsampling_set_by_cli) {
     // At medium qualities, 420 subsampling begins to outperform 444.
     cinfo->comp_info[0].h_samp_factor = cinfo->comp_info[0].v_samp_factor = 2;
-    if (cinfo->jpeg_color_space == JCS_YCCK) {
+    if (cinfo->jpeg_color_space == JCS_YCCK && cinfo->num_components >= 4) {
       cinfo->comp_info[3].h_samp_factor = cinfo->comp_info[3].v_samp_factor = 2;
     }
   }
   // At quality 100 (distance 0) auto select RGB colorspace.
   if (distance <= 0.01f && cinfo->in_color_space == JCS_RGB &&
-      cinfo->jpeg_color_space != JCS_RGB && !cinfo->master->force_yuv) {
+      cinfo->jpeg_color_space != JCS_RGB && !cinfo->master->force_yuv &&
+      cinfo->num_components >= 3) {
     cinfo->jpeg_color_space = JCS_RGB;
     cinfo->write_Adobe_marker = TRUE;
     cinfo->comp_info[0].component_id = 'R';
@@ -1179,6 +1191,12 @@ void jpegli_write_tables(j_compress_ptr cinfo) {
   if (cinfo->dest == nullptr) {
     JPEGLI_ERROR("Missing destination.");
   }
+  if (cinfo->num_components > 0 && cinfo->comp_info == nullptr) {
+    JPEGLI_ERROR("Missing component info.");
+  }
+  if (cinfo->num_scans > 0 && cinfo->scan_info == nullptr) {
+    JPEGLI_ERROR("Missing scan info.");
+  }
   jpeg_comp_master* m = cinfo->master;
   (*cinfo->err->reset_error_mgr)(reinterpret_cast<j_common_ptr>(cinfo));
   (*cinfo->dest->init_destination)(cinfo);
@@ -1385,7 +1403,7 @@ void jpegli_finish_compress(j_compress_ptr cinfo) {
     jpegli::ZigZagShuffleBlocks(cinfo);
   }
 
-  if (m->psnr_target > 0) {
+  if (m->psnr_target > 0 && cinfo->global_state != jpegli::kEncWriteCoeffs) {
     jpegli::QuantizetoPSNR(cinfo);
   }
 
@@ -1409,6 +1427,9 @@ void jpegli_finish_compress(j_compress_ptr cinfo) {
       jpegli::WriteScanData(cinfo, i);
     }
   } else {
+    if (!m->bw.healthy) {
+      JPEGLI_ERROR("Unknown Huffman coded symbol");
+    }
     JumpToByteBoundary(&m->bw);
     if (!EmptyBitWriterBuffer(&m->bw)) {
       JPEGLI_ERROR("Output suspension is not supported in finish_compress");

@@ -139,7 +139,7 @@ void EncodeSOF(j_compress_ptr cinfo, bool is_baseline) {
                                                  : 0xc1;
   const size_t n_comps = cinfo->num_components;
   const size_t marker_len = 8 + 3 * n_comps;
-  std::vector<uint8_t> data(marker_len + 2);
+  uint8_t data[2 + 8 + 3 * kMaxComponents];
   size_t pos = 0;
   data[pos++] = 0xFF;
   data[pos++] = marker;
@@ -156,12 +156,13 @@ void EncodeSOF(j_compress_ptr cinfo, bool is_baseline) {
     data[pos++] = comp->component_id;
     data[pos++] = ((comp->h_samp_factor << 4u) | (comp->v_samp_factor));
     const uint32_t quant_idx = comp->quant_tbl_no;
-    if (cinfo->quant_tbl_ptrs[quant_idx] == nullptr) {
+    if (quant_idx >= NUM_QUANT_TBLS ||
+        cinfo->quant_tbl_ptrs[quant_idx] == nullptr) {
       JPEGLI_ERROR("Invalid component quant table index %u.", quant_idx);
     }
     data[pos++] = quant_idx;
   }
-  WriteOutput(cinfo, data);
+  WriteOutput(cinfo, data, pos);
 }
 
 void WriteFrameHeader(j_compress_ptr cinfo) {
@@ -193,11 +194,14 @@ void EncodeDHT(j_compress_ptr cinfo, size_t offset, size_t num) {
     const JHUFF_TBL& table = m->huffman_tables[offset + i];
     if (table.sent_table) continue;
     size_t total_count = 0;
-    for (size_t j = 0; j <= kJpegHuffmanMaxBitLength; ++j) {
+    for (size_t j = 1; j <= kJpegHuffmanMaxBitLength; ++j) {
       total_count += table.bits[j];
     }
     // Special case: empty DHT marker
     if (total_count == 0) break;
+    if (total_count > kJpegHuffmanAlphabetSize) {
+      JPEGLI_ERROR("Invalid Huffman table symbol count %zu", total_count);
+    }
     marker_len += total_count + kJpegHuffmanMaxBitLength + 1;
   }
   std::vector<uint8_t> data(marker_len + 2);
@@ -210,7 +214,7 @@ void EncodeDHT(j_compress_ptr cinfo, size_t offset, size_t num) {
     const JHUFF_TBL& table = m->huffman_tables[offset + t];
     if (table.sent_table) continue;
     size_t total_count = 0;
-    for (size_t i = 0; i <= kJpegHuffmanMaxBitLength; ++i) {
+    for (size_t i = 1; i <= kJpegHuffmanMaxBitLength; ++i) {
       total_count += table.bits[i];
     }
     // Empty DHT marker
@@ -232,7 +236,7 @@ void EncodeSOS(j_compress_ptr cinfo, int scan_index) {
   jpeg_comp_master* m = cinfo->master;
   const jpeg_scan_info* scan_info = &cinfo->scan_info[scan_index];
   const size_t marker_len = 6 + 2 * scan_info->comps_in_scan;
-  std::vector<uint8_t> data(marker_len + 2);
+  uint8_t data[2 + 6 + 2 * MAX_COMPS_IN_SCAN];
   size_t pos = 0;
   data[pos++] = 0xFF;
   data[pos++] = 0xDA;
@@ -242,15 +246,18 @@ void EncodeSOS(j_compress_ptr cinfo, int scan_index) {
   for (int i = 0; i < scan_info->comps_in_scan; ++i) {
     int comp_idx = scan_info->component_index[i];
     data[pos++] = cinfo->comp_info[comp_idx].component_id;
-    int dc_slot_id = m->slot_id_map[m->context_map[comp_idx]];
-    int ac_context = m->ac_ctx_offset[scan_index] + i;
-    int ac_slot_id = m->slot_id_map[m->context_map[ac_context]];
+    int dc_slot_id =
+        scan_info->Ss == 0 ? m->slot_id_map[m->context_map[comp_idx]] : 0;
+    int ac_slot_id =
+        scan_info->Se > 0
+            ? m->slot_id_map[m->context_map[m->ac_ctx_offset[scan_index] + i]]
+            : 16;
     data[pos++] = (dc_slot_id << 4u) + (ac_slot_id - 16);
   }
   data[pos++] = scan_info->Ss;
   data[pos++] = scan_info->Se;
   data[pos++] = ((scan_info->Ah << 4u) | (scan_info->Al));
-  WriteOutput(cinfo, data);
+  WriteOutput(cinfo, data, pos);
 }
 
 void WriteScanHeader(j_compress_ptr cinfo, int scan_index) {
@@ -375,7 +382,7 @@ void WriteACRefinementTokens(j_compress_ptr cinfo, int scan_index,
   const ScanTokenInfo& sti = m->scan_token_info[scan_index];
   const uint8_t context = m->ac_ctx_offset[scan_index];
   const HuffmanCodeTable* code = &m->coding_tables[m->context_map[context]];
-  size_t cycle_len = bw->len / 64;
+  size_t cycle_len = bw->len / 128;
   size_t next_cycle = cycle_len;
   size_t refbit_idx = 0;
   size_t eobrun_idx = 0;

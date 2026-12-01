@@ -471,12 +471,13 @@ int ProcessScan(j_decompress_ptr cinfo, const uint8_t* const data,
     if (*bit_pos > 0) {
       br.ReadBits(*bit_pos);
     }
-    if (start_pos + kMaxMCUByteSize > len) {
+    const bool saved_mcu_state = (start_pos + kMaxMCUByteSize > len);
+    if (saved_mcu_state) {
       SaveMCUCodingState(cinfo);
     }
 
     // Decode one MCU.
-    HWY_ALIGN_MAX static coeff_t sink_block[DCTSIZE2] = {0};
+    HWY_ALIGN_MAX coeff_t sink_block[DCTSIZE2] = {0};
     bool scan_ok = true;
     for (int i = 0; i < cinfo->comps_in_scan; ++i) {
       const jpeg_component_info* comp = cinfo->cur_comp_info[i];
@@ -535,7 +536,9 @@ int ProcessScan(j_decompress_ptr cinfo, const uint8_t* const data,
       // We hit a marker during parsing.
       JPEGLI_DASSERT(data[*pos] == 0xff);
       JPEGLI_DASSERT(data[*pos + 1] != 0);
-      RestoreMCUCodingState(cinfo);
+      if (saved_mcu_state) {
+        RestoreMCUCodingState(cinfo);
+      }
       JPEGLI_WARN("Incomplete scan detected.");
       return JPEG_SCAN_COMPLETED;
     }

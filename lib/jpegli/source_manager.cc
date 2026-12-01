@@ -81,12 +81,12 @@ void jpegli_stdio_src(j_decompress_ptr cinfo, FILE* infile) {
     JPEGLI_ERROR("jpeg_stdio_src: a different source manager was already set");
   }
   if (!cinfo->src) {
-    cinfo->src = reinterpret_cast<jpeg_source_mgr*>(
-        jpegli::Allocate<jpegli::StdioSourceManager>(cinfo, 1));
+    auto* src = jpegli::Allocate<jpegli::StdioSourceManager>(cinfo, 1);
+    src->buffer = jpegli::Allocate<uint8_t>(cinfo, jpegli::kStdioBufferSize);
+    cinfo->src = reinterpret_cast<jpeg_source_mgr*>(src);
   }
   auto* src = reinterpret_cast<jpegli::StdioSourceManager*>(cinfo->src);
   src->f = infile;
-  src->buffer = jpegli::Allocate<uint8_t>(cinfo, jpegli::kStdioBufferSize);
   src->pub.next_input_byte = src->buffer;
   src->pub.bytes_in_buffer = 0;
   src->pub.init_source = jpegli::init_stdio_source;

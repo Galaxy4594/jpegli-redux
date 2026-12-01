@@ -259,13 +259,13 @@ void ChooseDownsampleMethods(j_compress_ptr cinfo) {
       }
     } else if (v_factor == 3) {
       if (h_factor == 1) {
-        m->downsample_method[c] = HWY_DYNAMIC_DISPATCH(Downsample1x2);
+        m->downsample_method[c] = HWY_DYNAMIC_DISPATCH(Downsample1x3);
       } else if (h_factor == 2) {
-        m->downsample_method[c] = HWY_DYNAMIC_DISPATCH(Downsample2x2);
+        m->downsample_method[c] = HWY_DYNAMIC_DISPATCH(Downsample2x3);
       } else if (h_factor == 3) {
-        m->downsample_method[c] = HWY_DYNAMIC_DISPATCH(Downsample3x2);
+        m->downsample_method[c] = HWY_DYNAMIC_DISPATCH(Downsample3x3);
       } else if (h_factor == 4) {
-        m->downsample_method[c] = HWY_DYNAMIC_DISPATCH(Downsample4x2);
+        m->downsample_method[c] = HWY_DYNAMIC_DISPATCH(Downsample4x3);
       }
     } else if (v_factor == 4) {
       if (h_factor == 1) {

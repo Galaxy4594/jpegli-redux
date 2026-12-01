@@ -73,7 +73,8 @@ constexpr DI di;
 void GatherBlockStats(const int16_t* JPEGLI_RESTRICT coeffs,
                       const size_t coeffs_size,
                       int32_t* JPEGLI_RESTRICT nonzeros,
-                      int32_t* JPEGLI_RESTRICT sumabs) {
+                      int64_t* JPEGLI_RESTRICT sumabs) {
+  HWY_ALIGN int32_t row_sumabs[DCTSIZE2] = {0};
   for (size_t i = 0; i < coeffs_size; i += Lanes(d)) {
     size_t k = i % DCTSIZE2;
     const Rebind<int16_t, DI> di16;
@@ -82,7 +83,10 @@ void GatherBlockStats(const int16_t* JPEGLI_RESTRICT coeffs,
     const auto not_0 = Gt(abs_coeff, Zero(di));
     const auto nzero = IfThenElseZero(not_0, Set(di, 1));
     Store(Add(nzero, Load(di, nonzeros + k)), di, nonzeros + k);
-    Store(Add(abs_coeff, Load(di, sumabs + k)), di, sumabs + k);
+    Store(Add(abs_coeff, Load(di, row_sumabs + k)), di, row_sumabs + k);
+  }
+  for (size_t k = 0; k < DCTSIZE2; ++k) {
+    sumabs[k] += row_sumabs[k];
   }
 }
 
@@ -232,7 +236,7 @@ void WriteToOutput(j_decompress_ptr cinfo, float* JPEGLI_RESTRICT rows[],
       uint8_t* pixel = &scratch_space[num_channels * i];
       if (dither_mode == JDITHER_FS) {
         for (size_t c = 0; c < num_channels; ++c) {
-          float val = rows[c][i] * mul + LimitError(error_row[c][i]);
+          float val = rows[c][xoffset + i] * mul + LimitError(error_row[c][i]);
           pixel[c] = std::round(std::min(255.0f, std::max(0.0f, val)));
         }
       }
@@ -297,7 +301,7 @@ HWY_EXPORT(DecenterRow);
 void GatherBlockStats(const int16_t* JPEGLI_RESTRICT coeffs,
                       const size_t coeffs_size,
                       int32_t* JPEGLI_RESTRICT nonzeros,
-                      int32_t* JPEGLI_RESTRICT sumabs) {
+                      int64_t* JPEGLI_RESTRICT sumabs) {
   HWY_DYNAMIC_DISPATCH(GatherBlockStats)(coeffs, coeffs_size, nonzeros, sumabs);
 }
 
@@ -323,7 +327,7 @@ bool ShouldApplyDequantBiases(j_decompress_ptr cinfo, int ci) {
 // Proceedings International Conference on Information Technology: Coding and
 // Computing (Cat. No.PR00540), 2000, pp. 30-35, doi: 10.1109/ITCC.2000.844179.
 void ComputeOptimalLaplacianBiases(const int num_blocks, const int* nonzeros,
-                                   const int* sumabs, float* biases) {
+                                   const int64_t* sumabs, float* biases) {
   for (size_t k = 1; k < DCTSIZE2; ++k) {
     if (nonzeros[k] == 0) {
       biases[k] = 0.5f;
@@ -333,7 +337,7 @@ void ComputeOptimalLaplacianBiases(const int num_blocks, const int* nonzeros,
     float N = num_blocks;
     float N1 = nonzeros[k];
     float N0 = num_blocks - N1;
-    float S = sumabs[k];
+    float S = static_cast<float>(sumabs[k]);
     // Compute gamma from N0, N1, N, S (eq. 11), with A and B being just
     // temporary grouping of terms.
     float A = 4.0 * S + 2.0 * N;
@@ -380,6 +384,8 @@ bool do_smoothing(j_decompress_ptr cinfo) {
     }
 
     coef_bits_latch[ci][0] = coef_bits[0];
+    prev_coef_bits_latch[ci][0] =
+        cinfo->input_scan_number > 1 ? prev_coef_bits[0] : coef_bits[0];
 
     for (int coefi = 1; coefi < SAVED_COEFS; coefi++) {
       prev_coef_bits_latch[ci][coefi] =
@@ -398,7 +404,7 @@ void PredictSmooth(j_decompress_ptr cinfo, JBLOCKARRAY blocks, int component,
                    size_t bx, int iy) {
   const size_t imcu_row = cinfo->output_iMCU_row;
   int16_t* scratch = cinfo->master->smoothing_scratch_;
-  std::vector<int> Q_VAL(SAVED_COEFS);
+  int Q_VAL[SAVED_COEFS];
   int* coef_bits;
 
   std::array<std::array<int, 5>, 5> dc_values;
@@ -451,7 +457,7 @@ void PredictSmooth(j_decompress_ptr cinfo, JBLOCKARRAY blocks, int component,
     }
   }
 
-  JQUANT_TBL* quanttbl = cinfo->quant_tbl_ptrs[compinfo.quant_tbl_no];
+  JQUANT_TBL* quanttbl = compinfo.quant_table;
   for (size_t i = 0; i < 6; ++i) {
     Q_VAL[i] = quanttbl->quantval[Q_POS[i]];
   }
@@ -699,14 +705,14 @@ void ProcessOutput(j_decompress_ptr cinfo, size_t* num_output_rows,
         int downsampled_width = output_width / m->h_factor[c];
         size_t yc = y / m->v_factor[c];
         for (int dy = 0; dy < line_groups; ++dy) {
-          size_t ymid = yc + dy;
+          size_t ymid = std::min(yc + dy, m->raw_height_[c] - 1);
           const float* JPEGLI_RESTRICT row_mid = raw_out->Row(ymid);
           if (cinfo->do_fancy_upsampling && m->v_factor[c] == 2) {
             const float* JPEGLI_RESTRICT row_top =
                 ymid == 0 ? row_mid : raw_out->Row(ymid - 1);
-            const float* JPEGLI_RESTRICT row_bot = ymid + 1 == m->raw_height_[c]
-                                                       ? row_mid
-                                                       : raw_out->Row(ymid + 1);
+            const float* JPEGLI_RESTRICT row_bot =
+                ymid + 1 >= m->raw_height_[c] ? row_mid
+                                              : raw_out->Row(ymid + 1);
             Upsample2Vertical(row_top, row_mid, row_bot,
                               render_out->Row(2 * dy),
                               render_out->Row(2 * dy + 1), downsampled_width);
@@ -714,6 +720,19 @@ void ProcessOutput(j_decompress_ptr cinfo, size_t* num_output_rows,
             for (int yix = 0; yix < m->v_factor[c]; ++yix) {
               memcpy(render_out->Row(m->v_factor[c] * dy + yix), row_mid,
                      downsampled_width * sizeof(float));
+            }
+          }
+          const size_t valid_w =
+              std::min<size_t>(m->raw_width_[c], downsampled_width);
+          if (valid_w > 0 && valid_w < static_cast<size_t>(downsampled_width)) {
+            for (int yix = 0; yix < m->v_factor[c]; ++yix) {
+              float* JPEGLI_RESTRICT row =
+                  render_out->Row(m->v_factor[c] * dy + yix);
+              const float tail_val = row[valid_w - 1];
+              for (size_t x = valid_w;
+                   x < static_cast<size_t>(downsampled_width); ++x) {
+                row[x] = tail_val;
+              }
             }
           }
           if (m->h_factor[c] > 1) {

@@ -114,7 +114,9 @@ struct jpeg_decomp_master {
   int min_scaled_dct_size;
   int scaled_dct_size[jpegli::kMaxComponents];
 
+  size_t raw_width_[jpegli::kMaxComponents];
   size_t raw_height_[jpegli::kMaxComponents];
+  bool input_buffer_suspended_ = false;
   jpegli::RowBuffer<float> raw_output_[jpegli::kMaxComponents];
   jpegli::RowBuffer<float> render_output_[jpegli::kMaxComponents];
 
@@ -148,7 +150,7 @@ struct jpeg_decomp_master {
   // the sum of coefficient absolute values, used in dequantization bias
   // computation.
   int* nonzeros_;
-  int* sumabs_;
+  int64_t* sumabs_;
   size_t num_processed_blocks_[jpegli::kMaxComponents];
   float* biases_;
 #define SAVED_COEFS 10

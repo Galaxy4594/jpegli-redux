@@ -46,11 +46,13 @@ void* Alloc(j_common_ptr cinfo, int pool_id, size_t sizeofobject) {
   if (pool_id < 0 || pool_id >= 2 * JPOOL_NUMPOOLS) {
     JPEGLI_ERROR("Invalid pool id %d", pool_id);
   }
-  if (mem->pub.max_memory_to_use > 0 &&
-      mem->total_memory_usage + static_cast<uint64_t>(sizeofobject) >
-          static_cast<uint64_t>(mem->pub.max_memory_to_use)) {
-    JPEGLI_ERROR("Total memory usage exceeding %ld",
-                 mem->pub.max_memory_to_use);
+  if (mem->pub.max_memory_to_use > 0) {
+    const uint64_t limit = static_cast<uint64_t>(mem->pub.max_memory_to_use);
+    if (mem->total_memory_usage > limit ||
+        static_cast<uint64_t>(sizeofobject) > limit - mem->total_memory_usage) {
+      JPEGLI_ERROR("Total memory usage exceeding %ld",
+                   mem->pub.max_memory_to_use);
+    }
   }
   void* p;
   if (pool_id < JPOOL_NUMPOOLS) {
@@ -81,9 +83,19 @@ T** Alloc2dArray(j_common_ptr cinfo, int pool_id, JDIMENSION samplesperrow,
     pool_id += JPOOL_NUMPOOLS;
   }
   size_t alignment = lcm(sizeof(T), HWY_ALIGNMENT);
-  size_t memstride = RoundUpTo(samplesperrow * sizeof(T), alignment);
+  if (static_cast<size_t>(samplesperrow) >
+      (std::numeric_limits<size_t>::max() - alignment) / sizeof(T)) {
+    JPEGLI_ERROR("2D array row size overflow");
+  }
+  size_t memstride = RoundUpTo(static_cast<size_t>(samplesperrow) * sizeof(T),
+                               alignment);
   size_t stride = memstride / sizeof(T);
-  T* buffer = Allocate<T>(cinfo, numrows * stride, pool_id);
+  if (stride > 0 &&
+      static_cast<size_t>(numrows) >
+          std::numeric_limits<size_t>::max() / stride) {
+    JPEGLI_ERROR("2D array total size overflow");
+  }
+  T* buffer = Allocate<T>(cinfo, static_cast<size_t>(numrows) * stride, pool_id);
   for (size_t i = 0; i < numrows; ++i) {
     array[i] = &buffer[i * stride];
   }

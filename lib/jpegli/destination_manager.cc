@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #include "lib/jpegli/common.h"
 #include "lib/jpegli/encode.h"
@@ -68,8 +69,14 @@ struct MemoryDestinationManager {
 
   static boolean empty_output_buffer(j_compress_ptr cinfo) {
     auto* dest = reinterpret_cast<MemoryDestinationManager*>(cinfo->dest);
+    if (dest->buffer_size > std::numeric_limits<size_t>::max() / 2) {
+      JPEGLI_ERROR("Output buffer size overflow");
+    }
     uint8_t* next_buffer =
         reinterpret_cast<uint8_t*>(malloc(dest->buffer_size * 2));
+    if (next_buffer == nullptr) {
+      JPEGLI_ERROR("Out of memory in memory destination manager");
+    }
     memcpy(next_buffer, dest->current_buffer, dest->buffer_size);
     if (dest->temp_buffer != nullptr) {
       free(dest->temp_buffer);
@@ -101,12 +108,12 @@ void jpegli_stdio_dest(j_compress_ptr cinfo, FILE* outfile) {
     JPEGLI_ERROR("jpegli_stdio_dest: a different dest manager was already set");
   }
   if (!cinfo->dest) {
-    cinfo->dest = reinterpret_cast<jpeg_destination_mgr*>(
-        jpegli::Allocate<jpegli::StdioDestinationManager>(cinfo, 1));
+    auto* dest = jpegli::Allocate<jpegli::StdioDestinationManager>(cinfo, 1);
+    dest->buffer = jpegli::Allocate<uint8_t>(cinfo, jpegli::kDestBufferSize);
+    cinfo->dest = reinterpret_cast<jpeg_destination_mgr*>(dest);
   }
   auto* dest = reinterpret_cast<jpegli::StdioDestinationManager*>(cinfo->dest);
   dest->f = outfile;
-  dest->buffer = jpegli::Allocate<uint8_t>(cinfo, jpegli::kDestBufferSize);
   dest->pub.next_output_byte = dest->buffer;
   dest->pub.free_in_buffer = jpegli::kDestBufferSize;
   dest->pub.init_destination =
@@ -143,6 +150,9 @@ void jpegli_mem_dest(j_compress_ptr cinfo, unsigned char** outbuffer,
   if (*outbuffer == nullptr || *outsize == 0) {
     dest->temp_buffer =
         reinterpret_cast<uint8_t*>(malloc(jpegli::kDestBufferSize));
+    if (dest->temp_buffer == nullptr) {
+      JPEGLI_ERROR("Out of memory in memory destination manager");
+    }
     *outbuffer = dest->temp_buffer;
     *outsize = jpegli::kDestBufferSize;
   } else if (*outbuffer != dest->temp_buffer) {

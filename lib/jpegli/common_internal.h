@@ -87,12 +87,21 @@ class RowBuffer {
     static_assert(sizeof(T) == 4, "4-byte T is assumed");
     size_t vec_size = std::max(VectorSize(), sizeof(T));
     size_t alignment = std::max<size_t>(HWY_ALIGNMENT, vec_size);
+    if (rowsize >
+        (std::numeric_limits<size_t>::max() - 2 * alignment - vec_size) /
+            sizeof(T)) {
+      JPEGLI_ERROR("RowBuffer row size overflow");
+    }
     size_t min_memstride = alignment + rowsize * sizeof(T) + vec_size;
     size_t memstride = RoundUpTo(min_memstride, alignment);
     xsize_ = rowsize;
     ysize_ = num_rows;
     stride_ = memstride / sizeof(T);
     offset_ = alignment / sizeof(T);
+    if (stride_ > 0 &&
+        ysize_ > std::numeric_limits<size_t>::max() / stride_) {
+      JPEGLI_ERROR("RowBuffer total size overflow");
+    }
     data_ = ::jpegli::Allocate<T>(cinfo, ysize_ * stride_, JPOOL_IMAGE_ALIGNED);
   }
 

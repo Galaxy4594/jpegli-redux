@@ -273,15 +273,13 @@ void ApplySharpYuvDownsampleImpl(j_compress_ptr cinfo) {
   const size_t xsize_padded = m->xsize_blocks * DCTSIZE;
 
   if (cinfo->num_components < 3) return;
-  const int h_factor =
-      cinfo->max_h_samp_factor / cinfo->comp_info[1].h_samp_factor;
-  const int v_factor =
-      cinfo->max_v_samp_factor / cinfo->comp_info[1].v_samp_factor;
-  if (h_factor != 2 || v_factor != 2) {
-    for (int c = 1; c < cinfo->num_components; ++c) {
-      jpeg_component_info* comp = &cinfo->comp_info[c];
-      const int hf = cinfo->max_h_samp_factor / comp->h_samp_factor;
-      const int vf = cinfo->max_v_samp_factor / comp->v_samp_factor;
+  const bool is_420_sharpyuv =
+      (m->h_factor[0] == 1 && m->v_factor[0] == 1 && m->h_factor[1] == 2 &&
+       m->v_factor[1] == 2 && m->h_factor[2] == 2 && m->v_factor[2] == 2);
+  if (!is_420_sharpyuv) {
+    for (int c = 0; c < cinfo->num_components; ++c) {
+      const int hf = m->h_factor[c];
+      const int vf = m->v_factor[c];
       if (hf == 1 && vf == 1) continue;
       const size_t y_out0 = y0 / vf;
       float* rows_in[MAX_SAMP_FACTOR];

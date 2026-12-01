@@ -12,6 +12,8 @@
 
 namespace jpegli {
 
+bool CheckColorSpaceComponents(int num_components, J_COLOR_SPACE colorspace);
+
 void ChooseColorTransform(j_compress_ptr cinfo);
 
 void ChooseColorTransform(j_decompress_ptr cinfo);

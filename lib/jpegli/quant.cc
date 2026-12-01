@@ -636,6 +636,7 @@ namespace {
 
 bool IsYUV420(j_compress_ptr cinfo) {
   return (cinfo->jpeg_color_space == JCS_YCbCr &&
+          cinfo->comp_info != nullptr && cinfo->num_components >= 3 &&
           cinfo->comp_info[0].h_samp_factor == 2 &&
           cinfo->comp_info[0].v_samp_factor == 2 &&
           cinfo->comp_info[1].h_samp_factor == 1 &&
@@ -676,13 +677,17 @@ void SetQuantMatrices(j_compress_ptr cinfo, float distances[NUM_QUANT_TBLS],
       global_scale *= k420GlobalScale;
     }
     if (add_two_chroma_tables && m->color_shift_correction < 1.0f) {
-      cinfo->comp_info[2].quant_tbl_no = 2;
+      if (cinfo->comp_info != nullptr && cinfo->num_components >= 3) {
+        cinfo->comp_info[2].quant_tbl_no = 2;
+      }
       num_base_tables = 3;
       base_quant_matrix[0] = kBaseQuantMatrixYCbCr;
       base_quant_matrix[1] = kBaseQuantMatrixYCbCr + DCTSIZE2;
       base_quant_matrix[2] = kBaseQuantMatrixYCbCr + 2 * DCTSIZE2;
     } else {
-      cinfo->comp_info[2].quant_tbl_no = 1;
+      if (cinfo->comp_info != nullptr && cinfo->num_components >= 3) {
+        cinfo->comp_info[2].quant_tbl_no = 1;
+      }
       num_base_tables = 2;
       base_quant_matrix[0] = kBaseQuantMatrixYCbCr;
       // Use the Cr table for both Cb and Cr.

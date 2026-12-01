@@ -8,8 +8,10 @@
 #define JPEGLI_LIB_JPEGLI_MEMORY_MANAGER_H_
 
 #include <cstdlib>
+#include <limits>
 
 #include "lib/jpegli/common.h"
+#include "lib/jpegli/error.h"
 
 #define JPOOL_PERMANENT_ALIGNED (JPOOL_NUMPOOLS + JPOOL_PERMANENT)
 #define JPOOL_IMAGE_ALIGNED (JPOOL_NUMPOOLS + JPOOL_IMAGE)
@@ -20,6 +22,9 @@ void InitMemoryManager(j_common_ptr cinfo);
 
 template <typename T>
 T* Allocate(j_common_ptr cinfo, size_t len, int pool_id = JPOOL_PERMANENT) {
+  if (len > std::numeric_limits<size_t>::max() / sizeof(T)) {
+    JPEGLI_ERROR("Allocation size overflow");
+  }
   const size_t size = len * sizeof(T);  // NOLINT
   void* p = (*cinfo->mem->alloc_small)(cinfo, pool_id, size);
   return reinterpret_cast<T*>(p);

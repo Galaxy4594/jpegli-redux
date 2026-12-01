@@ -145,8 +145,8 @@ void TokenizeACProgressiveScanSIMD(j_compress_ptr cinfo, int scan_index,
         int k = TrailingZeros64Fast(nz);
         nz &= nz - 1;
         int r = k - next_k;
-        coeff_t temp = block[k];
-        coeff_t temp2;
+        int32_t temp = block[k];
+        int32_t temp2;
         if (temp < 0) {
           temp = -temp;
           temp >>= Al;
@@ -348,11 +348,11 @@ HWY_EXPORT(TokenizeACRefinementScanSIMD);
 
 void TokenizeProgressiveDC(const coeff_t* coeffs, int context, int Al,
                            coeff_t* last_dc_coeff, Token** next_token) {
-  coeff_t temp2;
-  coeff_t temp;
+  int32_t temp2;
+  int32_t temp;
   temp2 = coeffs[0] >> Al;
   temp = temp2 - *last_dc_coeff;
-  *last_dc_coeff = temp2;
+  *last_dc_coeff = static_cast<coeff_t>(temp2);
   temp2 = temp;
   if (temp < 0) {
     temp = -temp;
@@ -765,17 +765,28 @@ void CopyHuffmanTables(j_compress_ptr cinfo) {
                      m->slot_id_map, m->huffman_tables, &m->num_huffman_tables);
   }
   // Compute context map.
-  m->context_map = Allocate<uint8_t>(cinfo, 8, JPOOL_IMAGE);
-  memset(m->context_map, 0, 8);
+  size_t num_contexts = 4;
+  for (int i = 0; i < cinfo->num_scans; ++i) {
+    const jpeg_scan_info* si = &cinfo->scan_info[i];
+    if (si->Se > 0) {
+      num_contexts += si->comps_in_scan;
+    }
+  }
+  num_contexts = std::max<size_t>(8, num_contexts);
+  m->context_map = Allocate<uint8_t>(cinfo, num_contexts, JPOOL_IMAGE);
+  memset(m->context_map, 0, num_contexts);
   for (int c = 0; c < cinfo->num_components; ++c) {
     m->context_map[c] = inv_slot_map[cinfo->comp_info[c].dc_tbl_no];
   }
-  int ac_ctx = 4;
+  size_t ac_ctx = 4;
   for (int i = 0; i < cinfo->num_scans; ++i) {
     const jpeg_scan_info* si = &cinfo->scan_info[i];
     if (si->Se > 0) {
       for (int j = 0; j < si->comps_in_scan; ++j) {
         int c = si->component_index[j];
+        if (c < 0 || c >= cinfo->num_components) {
+          JPEGLI_ERROR("Invalid component index %d in scan", c);
+        }
         jpeg_component_info* comp = &cinfo->comp_info[c];
         m->context_map[ac_ctx++] = inv_slot_map[comp->ac_tbl_no + 4];
       }

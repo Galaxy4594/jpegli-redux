@@ -54,7 +54,9 @@ void JumpToByteBoundary(JpegBitWriter* bw) {
   if (n_bits > 0) {
     WriteBits(bw, n_bits, (1u << n_bits) - 1);
   }
-  bw->put_buffer <<= bw->free_bits;
+  if (bw->free_bits < 64) {
+    bw->put_buffer <<= bw->free_bits;
+  }
   while (bw->free_bits <= 56) {
     int c = (bw->put_buffer >> 56) & 0xFF;
     EmitByte(bw, c);

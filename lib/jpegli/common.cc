@@ -6,6 +6,8 @@
 
 #include "lib/jpegli/common.h"
 
+#include <cstring>
+
 #include "lib/jpegli/common_internal.h"
 #include "lib/jpegli/decode_internal.h"
 #include "lib/jpegli/memory_manager.h"
@@ -39,12 +41,14 @@ void jpegli_destroy(j_common_ptr cinfo) {
 
 JQUANT_TBL* jpegli_alloc_quant_table(j_common_ptr cinfo) {
   JQUANT_TBL* table = jpegli::Allocate<JQUANT_TBL>(cinfo, 1);
+  memset(table, 0, sizeof(*table));
   table->sent_table = FALSE;
   return table;
 }
 
 JHUFF_TBL* jpegli_alloc_huff_table(j_common_ptr cinfo) {
   JHUFF_TBL* table = jpegli::Allocate<JHUFF_TBL>(cinfo, 1);
+  memset(table, 0, sizeof(*table));
   table->sent_table = FALSE;
   return table;
 }
@@ -54,6 +58,7 @@ int jpegli_bytes_per_sample(JpegliDataType data_type) {
     case JPEGLI_TYPE_UINT8:
       return 1;
     case JPEGLI_TYPE_UINT16:
+    case JPEGLI_TYPE_FLOAT16:
       return 2;
     case JPEGLI_TYPE_FLOAT:
       return 4;

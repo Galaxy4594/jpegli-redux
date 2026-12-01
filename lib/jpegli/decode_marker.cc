@@ -252,6 +252,7 @@ void ProcessSOS(j_decompress_ptr cinfo, const uint8_t* data, size_t len) {
         cinfo->coef_bits[c][i] = -1;
         if (i < SAVED_COEFS) {
           m->coef_bits_latch[c][i] = -1;
+          m->prev_coef_bits_latch[c][i] = -1;
         }
       }
     }
@@ -375,9 +376,6 @@ void ProcessDNL(j_decompress_ptr cinfo, const uint8_t* data, size_t len) {
 
 void ProcessDRI(j_decompress_ptr cinfo, const uint8_t* data, size_t len) {
   jpeg_decomp_master* m = cinfo->master;
-  if (m->found_dri_) {
-    JPEGLI_ERROR("Duplicate DRI marker.");
-  }
   m->found_dri_ = true;
   size_t pos = 2;
   JPEG_VERIFY_LEN(2);
