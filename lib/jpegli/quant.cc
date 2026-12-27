@@ -792,7 +792,13 @@ void SetQuantMatrices(j_compress_ptr cinfo, float distances[NUM_QUANT_TBLS],
             base_val *= 1.0f + 0.10f * static_cast<float>(uv - 4);
           }
           if (!is_yuv420) {
-            base_val *= 0.90f;
+            if (uv <= 5) {
+              base_val *= 0.90f;
+            } else if (m->chroma_ac_scale == 1.0f) {
+              base_val *= 1.0f + 0.08f * static_cast<float>(uv - 5);
+            } else {
+              base_val *= 0.90f;
+            }
           }
           // Cap extreme Nelder-Mead spikes relative to the effective luma step
           // (accounting for k420Rescale in 4:2:0 so the small 0.055-0.080

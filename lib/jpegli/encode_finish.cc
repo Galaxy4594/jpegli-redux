@@ -185,6 +185,19 @@ static constexpr float kTransportW[DCTSIZE2] = {
     0.4116935f, 0.4082483f, 0.3984095f, 0.3834825f, 0.3651484f, 0.3450328f, 0.3244428f, 0.3042903f,
 };
 
+// Pixel-SSE weights of each 8x8 DCT position (natural order) under 4x4-tile
+// perceptual DCT weighting (from jhm17 / hpvca: diag(B^T Q B)).
+static constexpr float kTile4Weights[DCTSIZE2] = {
+    1.8000f, 1.6531f, 1.0000f, 0.9153f, 0.4000f, 0.4897f, 0.2000f, 0.3419f,
+    1.6531f, 1.5255f, 0.9606f, 0.8663f, 0.3642f, 0.4571f, 0.2000f, 0.3290f,
+    1.0000f, 0.9606f, 0.8000f, 0.6565f, 0.2000f, 0.3107f, 0.2000f, 0.2723f,
+    0.9153f, 0.8663f, 0.6565f, 0.5634f, 0.2202f, 0.3010f, 0.2000f, 0.2613f,
+    0.4000f, 0.3642f, 0.2000f, 0.2202f, 0.2000f, 0.2090f, 0.2000f, 0.2065f,
+    0.4897f, 0.4571f, 0.3107f, 0.3010f, 0.2090f, 0.2322f, 0.2000f, 0.2192f,
+    0.2000f, 0.2000f, 0.2000f, 0.2000f, 0.2000f, 0.2000f, 0.2000f, 0.2000f,
+    0.3419f, 0.3290f, 0.2723f, 0.2613f, 0.2065f, 0.2192f, 0.2000f, 0.2111f,
+};
+
 }  // namespace
 }  // namespace jpegli
 #endif  // JPEGLI_ENCODE_FINISH_SHARED_
@@ -1480,14 +1493,14 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
       cinfo->comp_info[2].v_samp_factor == 1;
 
   const float distance = (m->distance >= 0.0f) ? m->distance : 1.0f;
-  const float lambda_hq = is_yuv420 ? 0.015f : 0.030f;
+  const float lambda_hq = is_yuv420 ? 0.026f : 0.045f;
   const float auto_lambda =
-      lambda_hq / (1.0f + 0.30f * std::max(0.0f, distance - 1.2f));
+      lambda_hq / (1.0f + 0.20f * std::max(0.0f, distance - 1.2f));
   const float base_lambda =
       (m->trellis_lambda >= 0.0f) ? m->trellis_lambda : auto_lambda;
   const float aq_hi_cap =
       Clamp(1.50f - 0.10f * std::max(0.0f, distance - 1.5f), 1.25f, 1.50f);
-  static constexpr float kDistortionPower = 0.15f;
+  static constexpr float kDistortionPower = 0.25f;
 
   // Pass 2: Run sparse-bitmask Viterbi trellis per block.
   for (int c = 0; c < cinfo->num_components; ++c) {
@@ -1517,11 +1530,15 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
 
     HWY_ALIGN float weights[DCTSIZE2];
     weights[0] = channel_weight;
+    const float tile_t = (is_luma || is_subsampled_chroma) ? 0.35f : 0.0f;
+    float tile_w[DCTSIZE2];
+    float sum_w = 0.0f;
+    float sum_tile = 0.0f;
     for (int z = 1; z < DCTSIZE2; ++z) {
       int k = kJPEGNaturalOrder[z];
       float step_ratio = Clamp(
           static_cast<float>(qtable->quantval[k]) / std::max(1.0f, mean_step),
-          0.60f, 1.65f);
+          0.45f, 2.20f);
       float w = channel_weight * std::pow(step_ratio, 2.0f * kDistortionPower);
       if (m->wasserstein_quant && is_luma) {
         w *= (0.90f + 0.25f * kTransportW[k]);
@@ -1529,6 +1546,16 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
         w *= (0.85f + 0.30f * kTransportW[k]);
       }
       weights[z] = w;
+      tile_w[z] = kTile4Weights[k] * step_ratio * step_ratio;
+      sum_w += w;
+      sum_tile += tile_w[z];
+    }
+    if (tile_t > 0.0f && sum_tile > 0.0f) {
+      const float scale = sum_w / sum_tile;
+      for (int z = 1; z < DCTSIZE2; ++z) {
+        weights[z] = std::pow(weights[z], 1.0f - tile_t) *
+                     std::pow(tile_w[z] * scale, tile_t);
+      }
     }
 
     const bool use_aq = m->use_adaptive_quantization;
@@ -1705,6 +1732,9 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
         } else {
           float norm_mask = block_raw_mask[bidx] / median_mask;
           lambda_scale *= Clamp(0.65f + 0.35f * norm_mask, 0.45f, aq_hi_cap);
+          if (is_luma && has_clip) {
+            lambda_scale = std::min(lambda_scale, 1.0f);
+          }
         }
       }
       if (sharpyuv_luma) {
@@ -1716,6 +1746,9 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
         if (block_y < 64.0f) {
           float shadow_t = Clamp((64.0f - block_y) / 64.0f, 0.0f, 1.0f);
           lambda_scale *= (1.0f - 0.45f * shadow_t);
+        } else if (block_y > 128.0f && !has_clip) {
+          float bright_mul = std::min(1.35f, std::pow(block_y / 128.0f, 0.35f));
+          lambda_scale *= 1.0f + (1.0f - text_score) * (bright_mul - 1.0f);
         }
       }
       if (text_score > 0.0f) {
