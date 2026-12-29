@@ -263,6 +263,7 @@ void QuantizeBlock(const float* dct, const float* qmc, float aq_strength,
 
   HWY_ALIGN float qval[DCTSIZE2];
   auto energy_vec = Zero(d);
+  auto raw_energy_vec = Zero(d);
   uint64_t nz_nat = 0;
   for (size_t k = 0; k < DCTSIZE2; k += Lanes(d)) {
     const auto val = Load(d, dct + k);
@@ -270,6 +271,7 @@ void QuantizeBlock(const float* dct, const float* qmc, float aq_strength,
     const auto qv = Mul(val, q);
     Store(qv, d, qval + k);
     energy_vec = Add(energy_vec, Mul(qv, qv));
+    raw_energy_vec = MulAdd(val, val, raw_energy_vec);
     const auto zb_offset = Load(d, zero_bias_offset + k);
     const auto nzero_mask = Ge(Abs(qv), zb_offset);
     nz_nat |= BitsFromMask(d, nzero_mask) << k;
@@ -278,6 +280,52 @@ void QuantizeBlock(const float* dct, const float* qmc, float aq_strength,
   }
   // Fast exit on DC-only blocks (skips horizontal reduction and 63-step scan).
   if ((nz_nat & ~uint64_t{1}) == 0) return;
+
+  // Precomputed Sobolev H^-1 / 2-Wasserstein radial transport weights:
+  // 1.0f / std::sqrt(1.0f + 0.10f * (u * u + v * v)) for u=k/8, v=k%8.
+  static constexpr float kTransportW[DCTSIZE2] = {
+      1.0000000f, 0.9534626f, 0.8451543f, 0.7254763f, 0.6201737f, 0.5345225f, 0.4662524f, 0.4116935f,
+      0.9534626f, 0.9128709f, 0.8164966f, 0.7071068f, 0.6085806f, 0.5270463f, 0.4612656f, 0.4082483f,
+      0.8451543f, 0.8164966f, 0.7453560f, 0.6593805f, 0.5773503f, 0.5063697f, 0.4472136f, 0.3984095f,
+      0.7254763f, 0.7071068f, 0.6593805f, 0.5976143f, 0.5345225f, 0.4767313f, 0.4264014f, 0.3834825f,
+      0.6201737f, 0.6085806f, 0.5773503f, 0.5345225f, 0.4879500f, 0.4428074f, 0.4016097f, 0.3651484f,
+      0.5345225f, 0.5270463f, 0.5063697f, 0.4767313f, 0.4428074f, 0.4082483f, 0.3752933f, 0.3450328f,
+      0.4662524f, 0.4612656f, 0.4472136f, 0.4264014f, 0.4016097f, 0.3752933f, 0.3492151f, 0.3244428f,
+      0.4116935f, 0.4082483f, 0.3984095f, 0.3834825f, 0.3651484f, 0.3450328f, 0.3244428f, 0.3042903f,
+  };
+  const bool is_luma = (zero_bias_offset[63] > 0.585f);
+
+  // Content-aware flat-noise deadzoning for AQ2: when pixel variance is low
+  // (< 12.0) and AC energy is HF-noise dominated (rather than a smooth LF slope),
+  // prune subtle post-process grain at u+v >= 2 while leaving busy texture blocks
+  // (raw_ac_e >= 12.0) and linear slopes (0,1)/(1,0) untouched.
+  const float raw_ac_e =
+      std::max(0.0f, GetLane(SumOfLanes(d, raw_energy_vec)) - dct[0] * dct[0]);
+  if (raw_ac_e < 12.0f) {
+    const float lf_e = dct[1] * dct[1] + dct[2] * dct[2] + dct[8] * dct[8] +
+                       dct[9] * dct[9] + dct[16] * dct[16];
+    const float raw_hf_e = std::max(0.0f, raw_ac_e - lf_e);
+    auto smoothstep = [](float e0, float e1, float x) {
+      float t = std::max(0.0f, std::min(1.0f, (x - e0) / (e1 - e0)));
+      return t * t * (3.0f - 2.0f * t);
+    };
+    const float flat_lowvar = 1.0f - smoothstep(2.0f, 12.0f, raw_ac_e);
+    const float flat_noise_w =
+        flat_lowvar * smoothstep(0.25f, 0.55f, raw_hf_e / (raw_ac_e + 1e-6f)) *
+        smoothstep(0.25f, 0.70f, raw_ac_e);
+    if (flat_noise_w > 1e-3f) {
+      const float boost = (is_luma ? 0.28f : 0.35f) * flat_noise_w;
+      for (int k = 1; k < DCTSIZE2; ++k) {
+        if ((k >> 3) + (k & 7) >= 2 && block[k] != 0) {
+          float fn_thr =
+              zero_bias_offset[k] + boost * (1.0f - 0.55f * kTransportW[k]);
+          if (std::abs(qval[k]) < fn_thr) {
+            block[k] = 0;
+          }
+        }
+      }
+    }
+  }
 
   // Total Block AC Energy Protection:
   // Compute sum of squared AC coefficients sum_{k=1..63} |qval_k|^2
@@ -311,7 +359,6 @@ void QuantizeBlock(const float* dct, const float* qmc, float aq_strength,
   // saturated Cb/Cr < 96 blocks are not misclassified as dark shadows.
   // Brightness modulation is already handled once by GammaModulation in
   // ComputeAdaptiveQuantField, so only shadow darkness is applied here.
-  const bool is_luma = (zero_bias_offset[63] > 0.585f);
   float darkness = 0.0f;
   if (wasserstein_quant && is_luma && dct[0] < 64.0f) {
     darkness = (64.0f - std::max(0.0f, dct[0])) / 64.0f;
@@ -329,18 +376,6 @@ void QuantizeBlock(const float* dct, const float* qmc, float aq_strength,
     aggr_threshold = std::min(aggr_threshold, max_deadzone);
 
     if (wasserstein_quant && is_luma) {
-      // Precomputed Sobolev H^-1 / 2-Wasserstein radial transport weights:
-      // 1.0f / std::sqrt(1.0f + 0.10f * (u * u + v * v)) for u=k/8, v=k%8.
-      static constexpr float kTransportW[DCTSIZE2] = {
-          1.0000000f, 0.9534626f, 0.8451543f, 0.7254763f, 0.6201737f, 0.5345225f, 0.4662524f, 0.4116935f,
-          0.9534626f, 0.9128709f, 0.8164966f, 0.7071068f, 0.6085806f, 0.5270463f, 0.4612656f, 0.4082483f,
-          0.8451543f, 0.8164966f, 0.7453560f, 0.6593805f, 0.5773503f, 0.5063697f, 0.4472136f, 0.3984095f,
-          0.7254763f, 0.7071068f, 0.6593805f, 0.5976143f, 0.5345225f, 0.4767313f, 0.4264014f, 0.3834825f,
-          0.6201737f, 0.6085806f, 0.5773503f, 0.5345225f, 0.4879500f, 0.4428074f, 0.4016097f, 0.3651484f,
-          0.5345225f, 0.5270463f, 0.5063697f, 0.4767313f, 0.4428074f, 0.4082483f, 0.3752933f, 0.3450328f,
-          0.4662524f, 0.4612656f, 0.4472136f, 0.4264014f, 0.4016097f, 0.3752933f, 0.3492151f, 0.3244428f,
-          0.4116935f, 0.4082483f, 0.3984095f, 0.3834825f, 0.3651484f, 0.3450328f, 0.3244428f, 0.3042903f,
-      };
       float transport_scale = 0.40f + 0.15f * darkness;
       aggr_threshold *= (1.0f - transport_scale * kTransportW[k]);
     }

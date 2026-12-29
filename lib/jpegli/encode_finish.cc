@@ -37,6 +37,11 @@ inline float Clamp(float val, float minval, float maxval) {
   return std::max(minval, std::min(maxval, val));
 }
 
+inline float Smoothstep(float edge0, float edge1, float x) {
+  float t = Clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+  return t * t * (3.0f - 2.0f * t);
+}
+
 inline int Ctz64(uint64_t x) {
 #if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_ARM64))
   unsigned long idx = 0;
@@ -1502,6 +1507,14 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
       Clamp(1.50f - 0.10f * std::max(0.0f, distance - 1.5f), 1.25f, 1.50f);
   static constexpr float kDistortionPower = 0.25f;
 
+  // Co-located smoothed luma region maps captured during c == 0 so chroma
+  // components (even when 4:2:0 downsampled) know whether they lie inside a
+  // flat subtle-noise background or next to flat line-art interiors.
+  size_t luma_w_blk = 0;
+  size_t luma_h_blk = 0;
+  std::vector<float> luma_noise_flat;
+  std::vector<float> luma_nbr_flat;
+
   // Pass 2: Run sparse-bitmask Viterbi trellis per block.
   for (int c = 0; c < cinfo->num_components; ++c) {
     const jpeg_component_info* comp = &cinfo->comp_info[c];
@@ -1528,9 +1541,19 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
     }
     mean_step /= 63.0f;
 
-    HWY_ALIGN float weights[DCTSIZE2];
-    weights[0] = channel_weight;
-    const float tile_t = (is_luma || is_subsampled_chroma) ? 0.35f : 0.0f;
+    // Dual spectral weight profiles:
+    //  - weights_photo: retains sharp HF texture/energy on busy photo blocks.
+    //  - weights_smooth: steeper HF rolloff for flat/noise and line-art blocks,
+    //    normalized on LF (z=1..5) to preserve smooth gradients and clean contours.
+    HWY_ALIGN float weights_photo[DCTSIZE2];
+    HWY_ALIGN float weights_smooth[DCTSIZE2];
+    weights_photo[0] = channel_weight;
+    weights_smooth[0] = channel_weight;
+    const float tile_t_photo = (is_luma || is_subsampled_chroma) ? 0.35f : 0.0f;
+    const float tile_t_smooth =
+        (is_luma || is_subsampled_chroma) ? 0.85f : 0.55f;
+    static constexpr float kHfDecay = 0.50f;
+    float base_w[DCTSIZE2];
     float tile_w[DCTSIZE2];
     float sum_w = 0.0f;
     float sum_tile = 0.0f;
@@ -1545,38 +1568,74 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
       } else if (m->wasserstein_quant && !is_luma) {
         w *= (0.85f + 0.30f * kTransportW[k]);
       }
-      weights[z] = w;
+      base_w[z] = w;
+      weights_photo[z] = w;
       tile_w[z] = kTile4Weights[k] * step_ratio * step_ratio;
       sum_w += w;
       sum_tile += tile_w[z];
     }
-    if (tile_t > 0.0f && sum_tile > 0.0f) {
+    if (sum_tile > 0.0f) {
       const float scale = sum_w / sum_tile;
       for (int z = 1; z < DCTSIZE2; ++z) {
-        weights[z] = std::pow(weights[z], 1.0f - tile_t) *
-                     std::pow(tile_w[z] * scale, tile_t);
+        const float tw = tile_w[z] * scale;
+        if (tile_t_photo > 0.0f) {
+          weights_photo[z] = std::pow(base_w[z], 1.0f - tile_t_photo) *
+                             std::pow(tw, tile_t_photo);
+        }
+        int k = kJPEGNaturalOrder[z];
+        int uv = (k >> 3) + (k & 7);
+        float decay =
+            1.0f / (1.0f + kHfDecay * static_cast<float>(std::max(0, uv - 2)));
+        weights_smooth[z] =
+            std::pow(base_w[z], 1.0f - tile_t_smooth) *
+            std::pow(tw, tile_t_smooth) * decay;
       }
+      float lf_photo = 0.0f;
+      float lf_smooth = 0.0f;
+      for (int z = 1; z <= 2; ++z) {
+        lf_photo += weights_photo[z];
+        lf_smooth += weights_smooth[z];
+      }
+      if (lf_smooth > 0.0f) {
+        const float lf_norm = lf_photo / lf_smooth;
+        for (int z = 1; z < DCTSIZE2; ++z) {
+          weights_smooth[z] *= lf_norm;
+        }
+      }
+    } else {
+      memcpy(weights_smooth + 1, weights_photo + 1,
+             (DCTSIZE2 - 1) * sizeof(float));
     }
 
     const bool use_aq = m->use_adaptive_quantization;
     const bool sharpyuv_luma = (m->use_sharpyuv && is_yuv420 && is_luma);
 
-    // Pre-pass: SIMD 3-class DCT structure / maskability classifier with
-    // content-only median normalization (ignoring flat blocks < 1.0 variance).
+    // Pre-pass: SIMD continuous content classifier (textured / flat-noise /
+    // smooth-gradient / edge) with 2D spatial smoothing and content-filtered
+    // median normalization.
+    struct BlockRegionFeat {
+      float raw_mask;
+      float flat_lowvar;
+      float noise_flat;
+      float smooth_grad;
+    };
     const size_t w_blk_c = comp->width_in_blocks;
     const size_t h_blk_c = comp->height_in_blocks;
     const size_t num_blocks = h_blk_c * w_blk_c;
     std::vector<float> block_ac_energy;
-    std::vector<float> block_raw_mask;
+    std::vector<float> block_hf_ratio;
+    std::vector<float> block_maskability;
+    std::vector<BlockRegionFeat> block_feat;
     std::vector<uint8_t> block_is_smooth(num_blocks, 0);
     float median_mask = 1.0f;
     if (use_aq && num_blocks > 0) {
       block_ac_energy.resize(num_blocks);
-      block_raw_mask.resize(num_blocks);
+      block_hf_ratio.resize(num_blocks);
+      block_maskability.resize(num_blocks);
+      block_feat.resize(num_blocks);
       std::vector<float> content_masks;
       content_masks.reserve(num_blocks);
       static constexpr float kInvQ4Scale = 1.0f / 128.0f;
-      static constexpr float kMinContentVariance = 1.0f;
 
       run_parallel([&](size_t tid, size_t nt) {
         const auto v_inv_q4 = Set(df, kInvQ4Scale);
@@ -1609,47 +1668,95 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
             const float diag_energy = GetLane(SumOfLanes(df, v_diag));
             const float peak_energy = GetLane(MaxOfLanes(df, v_peak));
 
-            float inv_ac = 1.0f / (ac_energy + 1e-6f);
-            float spread =
+            const float inv_ac = 1.0f / (ac_energy + 1e-6f);
+            const float hf_ratio = hf_energy * inv_ac;
+            const float spread =
                 1.0f - Clamp((peak_energy * inv_ac) * 3.0f, 0.0f, 1.0f);
-            float isotropy = Clamp((diag_energy * inv_ac) * 2.5f, 0.0f, 1.0f);
-            float maskability = spread * (0.4f + 0.6f * isotropy);
-            float raw_mask = qf[bx * h_factor] * maskability;
+            const float isotropy = Clamp((diag_energy * inv_ac) * 2.5f, 0.0f, 1.0f);
+            const float maskability = spread * (0.4f + 0.6f * isotropy);
+            const float raw_mask = qf[bx * h_factor] * maskability;
 
-            size_t bidx = static_cast<size_t>(by) * w_blk_c + bx;
+            const float raw_flat_lowvar =
+                1.0f - Smoothstep(2.0f, 12.0f, ac_energy);
+            const float raw_noise_flat =
+                raw_flat_lowvar * Smoothstep(0.25f, 0.55f, hf_ratio) *
+                Smoothstep(0.25f, 0.70f, ac_energy);
+            const float raw_smooth_grad =
+                (1.0f - Smoothstep(0.8f, 3.0f, hf_energy)) *
+                (1.0f - Smoothstep(40.0f, 150.0f, ac_energy)) *
+                (1.0f - raw_noise_flat) *
+                (1.0f - Smoothstep(0.30f, 0.60f, hf_ratio));
+
+            const size_t bidx = static_cast<size_t>(by) * w_blk_c + bx;
             block_ac_energy[bidx] = ac_energy;
-            block_raw_mask[bidx] = raw_mask;
-            if (ac_energy < 1.0f || (hf_energy < 1.5f && ac_energy < 150.0f)) {
+            block_hf_ratio[bidx] = hf_ratio;
+            block_maskability[bidx] = maskability;
+            block_feat[bidx] = {raw_mask, raw_flat_lowvar, raw_noise_flat,
+                                raw_smooth_grad};
+            if (raw_smooth_grad > 0.45f && raw_noise_flat < 0.35f) {
               block_is_smooth[bidx] = 1;
             }
           }
         }
       });
       if (w_blk_c >= 2 && h_blk_c >= 2) {
-        std::vector<float> smoothed(num_blocks);
+        std::vector<BlockRegionFeat> smoothed(num_blocks);
         run_parallel([&](size_t tid, size_t nt) {
           const size_t y0 = (h_blk_c * tid) / nt;
           const size_t y1 = (h_blk_c * (tid + 1)) / nt;
           for (size_t by = y0; by < y1; ++by) {
             size_t y_up = (by > 0) ? (by - 1) : 0;
             size_t y_dn = (by + 1 < h_blk_c) ? (by + 1) : (h_blk_c - 1);
-            const float* r_c = &block_raw_mask[by * w_blk_c];
-            const float* r_u = &block_raw_mask[y_up * w_blk_c];
-            const float* r_d = &block_raw_mask[y_dn * w_blk_c];
-            float* r_o = &smoothed[by * w_blk_c];
+            const BlockRegionFeat* r_c = &block_feat[by * w_blk_c];
+            const BlockRegionFeat* r_u = &block_feat[y_up * w_blk_c];
+            const BlockRegionFeat* r_d = &block_feat[y_dn * w_blk_c];
+            BlockRegionFeat* r_o = &smoothed[by * w_blk_c];
             for (size_t bx = 0; bx < w_blk_c; ++bx) {
               size_t x_l = (bx > 0) ? (bx - 1) : 0;
               size_t x_r = (bx + 1 < w_blk_c) ? (bx + 1) : (w_blk_c - 1);
-              r_o[bx] = 0.50f * r_c[bx] +
-                        0.125f * (r_c[x_l] + r_c[x_r] + r_u[bx] + r_d[bx]);
+              r_o[bx].raw_mask =
+                  0.50f * r_c[bx].raw_mask +
+                  0.125f * (r_c[x_l].raw_mask + r_c[x_r].raw_mask +
+                            r_u[bx].raw_mask + r_d[bx].raw_mask);
+              r_o[bx].flat_lowvar =
+                  0.50f * r_c[bx].flat_lowvar +
+                  0.125f * (r_c[x_l].flat_lowvar + r_c[x_r].flat_lowvar +
+                            r_u[bx].flat_lowvar + r_d[bx].flat_lowvar);
+              r_o[bx].noise_flat =
+                  0.50f * r_c[bx].noise_flat +
+                  0.125f * (r_c[x_l].noise_flat + r_c[x_r].noise_flat +
+                            r_u[bx].noise_flat + r_d[bx].noise_flat);
+              r_o[bx].smooth_grad =
+                  0.50f * r_c[bx].smooth_grad +
+                  0.125f * (r_c[x_l].smooth_grad + r_c[x_r].smooth_grad +
+                            r_u[bx].smooth_grad + r_d[bx].smooth_grad);
             }
           }
         });
-        block_raw_mask.swap(smoothed);
+        block_feat.swap(smoothed);
+      }
+      if (is_luma) {
+        luma_w_blk = w_blk_c;
+        luma_h_blk = h_blk_c;
+        luma_noise_flat.resize(num_blocks);
+        luma_nbr_flat.resize(num_blocks);
+        for (size_t bidx = 0; bidx < num_blocks; ++bidx) {
+          luma_noise_flat[bidx] = block_feat[bidx].noise_flat;
+          luma_nbr_flat[bidx] = block_feat[bidx].flat_lowvar;
+        }
       }
       for (size_t bidx = 0; bidx < num_blocks; ++bidx) {
-        if (block_ac_energy[bidx] >= kMinContentVariance) {
-          content_masks.push_back(block_raw_mask[bidx]);
+        const float ac_e = block_ac_energy[bidx];
+        if (ac_e >= 6.0f || (ac_e >= 1.5f && block_hf_ratio[bidx] < 0.35f)) {
+          content_masks.push_back(block_feat[bidx].raw_mask);
+        }
+      }
+      if (content_masks.size() * 100 < num_blocks) {
+        content_masks.clear();
+        for (size_t bidx = 0; bidx < num_blocks; ++bidx) {
+          if (block_ac_energy[bidx] >= 1.0f) {
+            content_masks.push_back(block_feat[bidx].raw_mask);
+          }
         }
       }
       if (!content_masks.empty()) {
@@ -1701,12 +1808,38 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
                               static_cast<float>(max_yts) * (1.0f / 63.0f));
       }
 
+      float eff_noise_flat = 0.0f;
+      float eff_nbr_flat = 0.0f;
+      if (use_aq && !block_ac_energy.empty()) {
+        eff_noise_flat = block_feat[bidx].noise_flat;
+        eff_nbr_flat = block_feat[bidx].flat_lowvar;
+        if (!is_luma && !luma_noise_flat.empty() && luma_w_blk > 0 &&
+            luma_h_blk > 0) {
+          float y_nf_sum = 0.0f;
+          float y_nb_sum = 0.0f;
+          int y_cnt = 0;
+          for (size_t dy = 0; dy < v_factor; ++dy) {
+            size_t yby = std::min<size_t>(by * v_factor + dy, luma_h_blk - 1);
+            for (size_t dx = 0; dx < h_factor; ++dx) {
+              size_t ybx = std::min<size_t>(bx * h_factor + dx, luma_w_blk - 1);
+              size_t ybidx = yby * luma_w_blk + ybx;
+              y_nf_sum += luma_noise_flat[ybidx];
+              y_nb_sum += luma_nbr_flat[ybidx];
+              ++y_cnt;
+            }
+          }
+          const float inv_y = 1.0f / static_cast<float>(y_cnt);
+          eff_noise_flat = std::max(eff_noise_flat, y_nf_sum * inv_y);
+          eff_nbr_flat = std::max(eff_nbr_flat, y_nb_sum * inv_y);
+        }
+      }
+
       const bool is_smooth_grad =
           (!block_is_smooth.empty() && block_is_smooth[bidx] != 0 &&
            text_score <= 0.05f);
       const bool do_spatial_refine =
           m->spatial_refine && (text_score > 0.05f || (is_luma && has_clip));
-      bool has_smooth_nbr = is_smooth_grad;
+      bool has_smooth_nbr = is_smooth_grad || (eff_nbr_flat > 0.35f);
       if (!has_smooth_nbr && !block_is_smooth.empty()) {
         if ((bx > 0 && block_is_smooth[bidx - 1]) ||
             (bx + 1 < w_blk_c && block_is_smooth[bidx + 1]) ||
@@ -1715,8 +1848,9 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
           has_smooth_nbr = true;
         }
       }
-      const bool do_dering_refine = m->spatial_refine && !do_spatial_refine &&
-                                    has_smooth_edge && has_smooth_nbr;
+      const bool do_dering_refine =
+          m->spatial_refine && !do_spatial_refine && has_smooth_edge &&
+          has_smooth_nbr;
       const bool do_seam_refine = allow_seam && m->spatial_refine && !is_luma &&
                                   !do_spatial_refine && !do_dering_refine &&
                                   is_smooth_grad;
@@ -1725,17 +1859,54 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
         memcpy(raw_cblock, cblock, DCTSIZE2 * sizeof(int16_t));
       }
 
+      float w_flat = 0.0f;
+      float w_grad = 0.0f;
+      float w_edge = 0.0f;
+      float w_texture = 1.0f;
       float lambda_scale = 1.0f;
       if (use_aq && !block_ac_energy.empty()) {
-        if (block_ac_energy[bidx] < 1.0f || is_smooth_grad) {
-          lambda_scale *= 0.45f;
+        const float ac_e = block_ac_energy[bidx];
+        const float hf_e = ac_e * block_hf_ratio[bidx];
+        const BlockRegionFeat& feat = block_feat[bidx];
+
+        w_flat = Clamp(
+            eff_noise_flat * (1.0f - Smoothstep(4.0f, 18.0f, ac_e)),
+            0.0f, 1.0f);
+        w_grad = Clamp(
+            feat.smooth_grad * (1.0f - w_flat) *
+                (1.0f - Smoothstep(2.0f, 6.0f, hf_e)) *
+                (1.0f - Smoothstep(0.25f, 0.50f, block_hf_ratio[bidx])),
+            0.0f, 1.0f);
+        w_edge =
+            Smoothstep(6.0f, 20.0f, ac_e) *
+            Smoothstep(0.40f, 0.70f, eff_nbr_flat) *
+            Clamp((1.0f - block_maskability[bidx]) * 1.10f +
+                      (has_smooth_edge ? 0.35f : 0.0f) + text_score * 0.50f,
+                  0.0f, 1.0f);
+        const float w_non_tex = w_flat + w_grad + w_edge;
+        if (w_non_tex > 1.0f) {
+          const float inv_w = 1.0f / w_non_tex;
+          w_flat *= inv_w;
+          w_grad *= inv_w;
+          w_edge *= inv_w;
+          w_texture = 0.0f;
         } else {
-          float norm_mask = block_raw_mask[bidx] / median_mask;
-          lambda_scale *= Clamp(0.65f + 0.35f * norm_mask, 0.45f, aq_hi_cap);
-          if (is_luma && has_clip) {
-            lambda_scale = std::min(lambda_scale, 1.0f);
-          }
+          w_texture = 1.0f - w_non_tex;
         }
+
+        const float norm_mask = feat.raw_mask / median_mask;
+        float ls_tex = Clamp(0.65f + 0.35f * norm_mask, 0.45f, aq_hi_cap);
+        if (is_luma && has_clip) {
+          ls_tex = std::min(ls_tex, 1.0f);
+        }
+        const float ls_grad = 0.45f;
+        const float ls_flat =
+            is_yuv420 ? (is_luma ? 1.75f : 2.60f) : (is_luma ? 1.35f : 1.70f);
+        const float ls_edge = is_luma ? 1.00f : 1.05f;
+        lambda_scale *=
+            (w_texture * ls_tex + w_grad * ls_grad + w_flat * ls_flat +
+             w_edge * ls_edge) /
+            (w_texture + w_grad + w_flat + w_edge + 1e-6f);
       }
       if (sharpyuv_luma) {
         lambda_scale *= 0.88f;
@@ -1770,8 +1941,24 @@ void TrellisQuantizeCoeffsImpl(j_compress_ptr cinfo) {
                                block_ac_energy[y_up * w_blk_c + bx] +
                                block_ac_energy[y_dn * w_blk_c + bx]);
         if (nbr_e > 4.0f) {
-          dc_only_penalty = 0.5f * Clamp((nbr_e - 4.0f) / 20.0f, 0.0f, 1.0f);
+          dc_only_penalty =
+              0.5f * Clamp((nbr_e - 4.0f) / 20.0f, 0.0f, 1.0f) *
+              (1.0f - w_flat);
         }
+      }
+
+      HWY_ALIGN float weights_blk[DCTSIZE2];
+      const float smooth_spec_t =
+          Clamp(w_flat + 0.20f * w_edge, 0.0f, 1.0f);
+      const float* weights = weights_photo;
+      if (smooth_spec_t > 1e-3f) {
+        const auto v_t = Set(df, smooth_spec_t);
+        for (size_t z = 0; z < DCTSIZE2; z += N) {
+          const auto wp = Load(df, weights_photo + z);
+          const auto ws = Load(df, weights_smooth + z);
+          Store(MulAdd(v_t, Sub(ws, wp), wp), df, weights_blk + z);
+        }
+        weights = weights_blk;
       }
 
       TrellisQuantizeBlock(cblock, qmc, prices[tbl], weights,
