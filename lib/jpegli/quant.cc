@@ -600,7 +600,7 @@ float QuantValsToDistance(j_compress_ptr cinfo) {
     // quant table slot 3 (and clamp negative indices defensively).
     int base_idx = std::max(0, std::min(quant_idx, 2));
     const float* base_qm = &kBaseQuantMatrixYCbCr[base_idx * DCTSIZE2];
-    for (int k = 0; k < DCTSIZE2; ++k) {
+    for (int k = 0; k < 2; ++k) {
       float dmin = 0.0;
       float dmax = kDistMax;
       float invq = 1.0f / base_qm[k] / global_scale;
@@ -729,16 +729,105 @@ void SetQuantMatrices(j_compress_ptr cinfo, float distances[NUM_QUANT_TBLS],
         float cr_val = base_quant_matrix[2][k];
         base_val += boost * (cr_val - base_val);
       }
-      if (m->wasserstein_quant) {
-        // Optimal transport / Wasserstein metric Sobolev H^-1 reweighting:
-        // Transporting error across low frequencies has high spatial transport cost,
-        // so low frequencies are quantized finer, while high frequencies (which cancel
-        // out over 1-2 pixels) absorb the bitrate constraint.
+      if (m->energy_based_rdoq && !xyb && !m->use_std_tables) {
+        // CastleCSF / CVVDP perceptual frequency shaping:
+        // Smooth out the Nelder-Mead notch in kBaseQuantMatrixYCbCr at the
+        // human CSF peak (2 <= u + v <= 4 along rows/cols 0..1, especially
+        // (0,2), (2,0), (1,1), (1,2), (2,1), (0,3), (3,0), (1,3), (3,1)),
+        // and roll off invisible high diagonal frequencies (u + v >= 7, where
+        // kBaseQuantMatrixYCbCr dips at (7,7)).
         int u = k / 8;
         int v = k % 8;
-        float r = std::sqrt(static_cast<float>(u * u + v * v));
-        float w_scale = std::pow((r + 1.2f) / 4.5f, 0.30f);
-        base_val *= w_scale;
+        int uv = u + v;
+        if (quant_idx == 0) {
+          if (uv == 0) {
+            base_val *= 0.90f;
+          } else if (uv == 1) {
+            base_val *= 0.86f;
+          } else if ((u == 0 && v == 2) || (u == 2 && v == 0)) {
+            base_val *= 0.65f;
+          } else if (u == 1 && v == 1) {
+            base_val *= 0.80f;
+          } else if ((u == 1 && v == 2) || (u == 2 && v == 1)) {
+            base_val *= 0.75f;
+          } else if (uv >= 3 && uv <= 4 && (u <= 1 || v <= 1)) {
+            base_val *= 0.84f;
+          } else if (uv >= 7) {
+            // Gentle HF rolloff at high quality; taper off at low quality
+            // where kExponent already makes HF steps very coarse.
+            float hq_taper =
+                std::max(0.0f, std::min(1.0f, (4.0f - distances[0]) / 2.5f));
+            float high_scale =
+                1.0f + (0.04f * hq_taper) * static_cast<float>(uv - 6);
+            base_val *= high_scale;
+          }
+          // At moderate/low quality (distance > 2.0), jpegli's kExponent makes
+          // Luma HF grow 2-3x steeper than DC/LF. Gently ease Luma mid/HF
+          // (uv >= 3) while keeping DC intact so fine shadow/foliage detail
+          // is not crushed without losing low-bitrate gradient DC precision.
+          if (distances[0] > 2.0f && uv >= 3) {
+            float steep_t =
+                std::min(1.0f, (distances[0] - 2.0f) / 6.0f);
+            base_val *= (1.0f - 0.10f * steep_t);
+          }
+          if (uv >= 2 && m->use_adaptive_quantization && !m->trellis_rdoq &&
+              m->cicp_transfer_function != kTransferFunctionPQ &&
+              m->cicp_transfer_function != kTransferFunctionHLG) {
+            base_val *= 1.08f;
+          }
+        } else {
+          // For chroma, protect DC and linear gradient slopes (u + v <= 1) as
+          // well as the low-frequency CSF peak (u + v <= 3) to prevent 8x8
+          // chroma blocking on smooth color gradients, and cap the extreme
+          // bottom-right corner cliff in kBaseQuantMatrixYCbCr.
+          if (uv == 0) {
+            base_val *= 0.78f;
+          } else if (uv == 1) {
+            base_val *= 0.72f;
+          } else if ((u == 0 && v == 2) || (u == 2 && v == 0)) {
+            base_val *= 0.78f;
+          } else if (uv >= 2 && uv <= 3 && (u <= 1 || v <= 1)) {
+            base_val *= 0.85f;
+          } else if (uv >= 5 && is_yuv420 && !m->trellis_rdoq) {
+            base_val *= 1.0f + 0.10f * static_cast<float>(uv - 4);
+          }
+          if (!is_yuv420) {
+            base_val *= 0.90f;
+          }
+          // Cap extreme Nelder-Mead spikes relative to the effective luma step
+          // (accounting for k420Rescale in 4:2:0 so the small 0.055-0.080
+          // rescale entries at u+v >= 12 are not double-reduced into a HF dip).
+          float rescale = is_yuv420 ? k420Rescale[k] : 1.0f;
+          float luma_cap = (3.8f * base_quant_matrix[0][k]) / rescale;
+          base_val = std::min(base_val, luma_cap);
+        }
+        // At low quality (distance > 4.5, e.g. low-bitrate target_size or Q<50),
+        // gently protect linear gradient slopes (u+v == 1) and chroma DC/LF
+        // without over-inflating Luma HF.
+        if (m->trellis_rdoq) {
+          float lq = std::max(
+              0.0f, std::min(1.0f, (distances[quant_idx] - 4.5f) / 6.0f));
+          if (lq > 0.0f) {
+            if (quant_idx == 0) {
+              if (uv == 1) {
+                base_val *= (1.0f - 0.12f * lq);
+              }
+            } else {
+              if (uv == 0) {
+                base_val *= (1.0f - 0.10f * lq);
+              } else if (uv == 1) {
+                base_val *= (1.0f - 0.18f * lq);
+              } else if (uv >= 5 && is_yuv420) {
+                base_val *=
+                    (1.0f + 0.08f * lq * static_cast<float>(uv - 4));
+              }
+            }
+          }
+        }
+      }
+      if (!xyb && !m->use_std_tables && quant_idx > 0 && k > 0 &&
+          m->chroma_ac_scale != 1.0f) {
+        base_val *= m->chroma_ac_scale;
       }
       int qval = std::round(scale * base_val);
       (*qtable)->quantval[k] = std::max(1, std::min(qval, quant_max));
@@ -775,6 +864,20 @@ void InitQuantizer(j_compress_ptr cinfo, QuantPass pass) {
       }
     }
   }
+  if (m->trellis_rdoq) {
+    // Trellis RDOQ handles all AC quantization via its unified R-D objective
+    // in TrellisQuantizeCoeffs; only DC deadzone parameters are needed here.
+    for (int c = 0; c < cinfo->num_components; ++c) {
+      for (int k = 0; k < DCTSIZE2; ++k) {
+        m->zero_bias_mul[c][k] = 0.0f;
+        m->zero_bias_offset[c][k] = 0.0f;
+      }
+      if (cinfo->jpeg_color_space == JCS_YCbCr && c < 3) {
+        m->zero_bias_offset[c][0] = kZeroBiasOffsetYCbCrDC[c];
+      }
+    }
+    return;
+  }
   if (m->use_adaptive_quantization && m->adaptive_quantization_mode != 0) {
     for (int c = 0; c < cinfo->num_components; ++c) {
       for (int k = 0; k < DCTSIZE2; ++k) {
@@ -802,6 +905,35 @@ void InitQuantizer(j_compress_ptr cinfo, QuantPass pass) {
           m->zero_bias_mul[c][k] = (mix0 * mul0 + mix1 * mul1) * correction;
           m->zero_bias_offset[c][k] =
               k == 0 ? kZeroBiasOffsetYCbCrDC[c] : kZeroBiasOffsetYCbCrAC[c];
+          if (m->energy_based_rdoq && k > 0) {
+            int u = k / 8;
+            int v = k % 8;
+            int uv = u + v;
+            // Protect CSF-peak low AC frequencies (1 <= u + v <= 4, min(u,v) <= 1)
+            // from pre-trellis zero-bias clipping and excessive deadzoning.
+            if (uv <= 4 && (u <= 1 || v <= 1)) {
+              m->zero_bias_offset[c][k] =
+                  0.505f + 0.018f * static_cast<float>(uv - 1);
+              if (c == 0) {
+                float csf_cap = 0.08f * static_cast<float>(uv);
+                m->zero_bias_mul[c][k] =
+                    std::min(m->zero_bias_mul[c][k], csf_cap);
+              }
+            }
+          }
+          if (m->wasserstein_quant && c == 0 && k > 0) {
+            int u = k / 8;
+            int v = k % 8;
+            float r = std::sqrt(static_cast<float>(u * u + v * v));
+            // Radially isotropic Sobolev H^-1 / 2-Wasserstein pre-trellis
+            // protection across the Luma CSF passband (r <= 5.0), preventing
+            // Step-1 clipping of interior diagonal and mid-frequency coefficients.
+            if (r <= 5.0f) {
+              m->zero_bias_offset[c][k] =
+                  std::min(m->zero_bias_offset[c][k],
+                           0.502f + 0.011f * (r - 1.0f));
+            }
+          }
         }
       }
       // Linearly interpolate Cb's dead-zoning parameters (both zero_bias_mul
@@ -815,6 +947,25 @@ void InitQuantizer(j_compress_ptr cinfo, QuantPass pass) {
           float cr_offset = m->zero_bias_offset[2][k];
           m->zero_bias_mul[1][k] += boost * (cr_mul - m->zero_bias_mul[1][k]);
           m->zero_bias_offset[1][k] += boost * (cr_offset - m->zero_bias_offset[1][k]);
+        }
+      }
+      if (m->use_sharpyuv && IsYUV420(cinfo)) {
+        // Slightly reduce Luma dead-zoning so AQ does not undo the luminance
+        // compensation that sharp_yuv injects around subsampled chroma edges.
+        for (int k = 1; k < DCTSIZE2; ++k) {
+          m->zero_bias_mul[0][k] *= 0.88f;
+        }
+      }
+      // For 4:2:0 subsampling, each Chroma DCT coefficient covers 4x the spatial
+      // area (16x16 luma pixels). Tighten Chroma dead-zoning asymmetrically
+      // (protecting red-green Cr more strongly than blue-yellow Cb) and lower
+      // the pre-trellis Chroma offset to 0.50 to prevent color blotching.
+      if (m->wasserstein_quant && IsYUV420(cinfo) && cinfo->num_components >= 3) {
+        for (int k = 1; k < DCTSIZE2; ++k) {
+          m->zero_bias_mul[1][k] *= 0.60f;
+          m->zero_bias_mul[2][k] *= 0.35f;
+          m->zero_bias_offset[1][k] = std::min(m->zero_bias_offset[1][k], 0.50f);
+          m->zero_bias_offset[2][k] = std::min(m->zero_bias_offset[2][k], 0.50f);
         }
       }
     }

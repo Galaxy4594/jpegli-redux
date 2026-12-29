@@ -413,6 +413,9 @@ bool IsStreamingSupported(j_compress_ptr cinfo) {
   if (cinfo->master->psnr_target > 0) {
     return false;
   }
+  if (cinfo->master->trellis_rdoq) {
+    return false;
+  }
   return true;
 }
 
@@ -495,7 +498,7 @@ void AllocateBuffers(j_compress_ptr cinfo) {
     m->fuzzy_erosion_tmp.Allocate(cinfo, 2, xsize_padded);
     m->pre_erosion.Allocate(cinfo, 6 * cinfo->max_v_samp_factor, xsize_padded);
     size_t qf_height = cinfo->max_v_samp_factor;
-    if (m->psnr_target > 0) {
+    if (m->psnr_target > 0 || m->trellis_rdoq) {
       qf_height *= cinfo->total_iMCU_rows;
     }
     m->quant_field.Allocate(cinfo, qf_height, xsize_blocks);
@@ -517,12 +520,35 @@ void AllocateBuffers(j_compress_ptr cinfo) {
     memset(m->zero_bias_mul[c], 0, DCTSIZE2 * sizeof(float));
     memset(m->zero_bias_offset[c], 0, DCTSIZE2 * sizeof(float));
   }
+  for (int c = 0; c < kMaxComponents; ++c) {
+    m->text_block_map[c] = nullptr;
+  }
+  if (m->trellis_rdoq && m->spatial_refine &&
+      cinfo->jpeg_color_space == JCS_YCbCr) {
+    for (int c = 0; c < cinfo->num_components; ++c) {
+      jpeg_component_info* comp = &cinfo->comp_info[c];
+      const size_t nblocks =
+          static_cast<size_t>(comp->width_in_blocks) * comp->height_in_blocks;
+      if (nblocks > 0) {
+        m->text_block_map[c] = Allocate<uint8_t>(cinfo, nblocks, JPOOL_IMAGE);
+        memset(m->text_block_map[c], 0, nblocks);
+      }
+    }
+  }
   if (m->use_sharpyuv) {
-    for (int i = 0; i < 7; ++i) {
+    // target_y (0) and best_y (1) span the full iMCU height; lin_r/g/b (2..4)
+    // and up_cb/cr (5..6) are reused 2 rows at a time to stay L1/L2-resident.
+    for (int i = 0; i < 2; ++i) {
       m->sharpyuv_workspace[i].Allocate(cinfo, iMCU_height, xsize_full);
     }
+    for (int i = 2; i < 7; ++i) {
+      m->sharpyuv_workspace[i].Allocate(cinfo, 2, xsize_full);
+    }
     for (int i = 7; i < 13; ++i) {
-      m->sharpyuv_workspace[i].Allocate(cinfo, iMCU_height / 2, xsize_full / 2);
+      // Allocate 2 extra halo rows (1 above, 1 below) for best_cb/best_cr
+      // (slots 9 and 10) to avoid vertical clamping seams at iMCU boundaries.
+      size_t h = (i == 9 || i == 10) ? (iMCU_height / 2 + 2) : (iMCU_height / 2);
+      m->sharpyuv_workspace[i].Allocate(cinfo, h, xsize_full / 2);
     }
   }
 }
@@ -555,8 +581,9 @@ void InitCompress(j_compress_ptr cinfo, boolean write_all_tables) {
       ChooseColorTransform(cinfo);
       ChooseDownsampleMethods(cinfo);
     }
-    QuantPass pass = m->psnr_target > 0 ? QuantPass::SEARCH_FIRST_PASS
-                                        : QuantPass::NO_SEARCH;
+    QuantPass pass = (m->psnr_target > 0 || m->trellis_rdoq)
+                         ? QuantPass::SEARCH_FIRST_PASS
+                         : QuantPass::NO_SEARCH;
     InitQuantizer(cinfo, pass);
   }
   if (write_all_tables) {
@@ -747,8 +774,12 @@ void jpegli_CreateCompress(j_compress_ptr cinfo, int version,
   cinfo->master->use_sharpyuv = false;
   cinfo->master->visual_energy_correction = true;
   cinfo->master->energy_based_rdoq = true;
-  cinfo->master->wasserstein_quant = false;
+  cinfo->master->wasserstein_quant = true;
+  cinfo->master->trellis_rdoq = false;
+  cinfo->master->spatial_refine = true;
+  cinfo->master->trellis_lambda = -1.0f;
   cinfo->master->color_shift_correction = 1.0f;
+  cinfo->master->chroma_ac_scale = 1.0f;
   cinfo->master->aq_scale = -1.0f;
   cinfo->master->distance = -1.0f;
   cinfo->master->progressive_level = jpegli::kDefaultProgressiveLevel;
@@ -1024,8 +1055,13 @@ void jpegli_set_adaptive_quantization_mode(j_compress_ptr cinfo, int mode) {
   CheckState(cinfo, jpegli::kEncStart);
   cinfo->master->adaptive_quantization_mode = mode;
   cinfo->master->use_adaptive_quantization = (mode > 0);
-  cinfo->master->visual_energy_correction = (mode == 2);
-  cinfo->master->energy_based_rdoq = (mode == 2);
+  cinfo->master->visual_energy_correction = (mode >= 2);
+  cinfo->master->energy_based_rdoq = (mode >= 2);
+  cinfo->master->wasserstein_quant = (mode >= 2);
+  cinfo->master->trellis_rdoq = (mode >= 3);
+  if (mode >= 3) {
+    cinfo->master->progressive_level = 3;
+  }
 }
 
 void jpegli_enable_adaptive_quantization(j_compress_ptr cinfo, boolean value) {
@@ -1035,11 +1071,14 @@ void jpegli_enable_adaptive_quantization(j_compress_ptr cinfo, boolean value) {
     cinfo->master->use_adaptive_quantization = false;
     cinfo->master->visual_energy_correction = false;
     cinfo->master->energy_based_rdoq = false;
+    cinfo->master->wasserstein_quant = false;
+    cinfo->master->trellis_rdoq = false;
   } else if (cinfo->master->adaptive_quantization_mode == 0) {
     cinfo->master->adaptive_quantization_mode = 2;
     cinfo->master->use_adaptive_quantization = true;
     cinfo->master->visual_energy_correction = true;
     cinfo->master->energy_based_rdoq = true;
+    cinfo->master->wasserstein_quant = true;
   }
 }
 
@@ -1070,6 +1109,21 @@ void jpegli_enable_energy_based_rdoq(j_compress_ptr cinfo, boolean value) {
 void jpegli_enable_wasserstein_quant(j_compress_ptr cinfo, boolean value) {
   CheckState(cinfo, jpegli::kEncStart);
   cinfo->master->wasserstein_quant = FROM_JPEGLI_BOOL(value);
+}
+
+void jpegli_enable_trellis_rdoq(j_compress_ptr cinfo, boolean value) {
+  CheckState(cinfo, jpegli::kEncStart);
+  cinfo->master->trellis_rdoq = FROM_JPEGLI_BOOL(value);
+}
+
+void jpegli_enable_spatial_refine(j_compress_ptr cinfo, boolean value) {
+  CheckState(cinfo, jpegli::kEncStart);
+  cinfo->master->spatial_refine = FROM_JPEGLI_BOOL(value);
+}
+
+void jpegli_set_trellis_lambda(j_compress_ptr cinfo, float lambda) {
+  CheckState(cinfo, jpegli::kEncStart);
+  cinfo->master->trellis_lambda = lambda;
 }
 
 void jpegli_simple_progression(j_compress_ptr cinfo) {
@@ -1405,6 +1459,8 @@ void jpegli_finish_compress(j_compress_ptr cinfo) {
 
   if (m->psnr_target > 0 && cinfo->global_state != jpegli::kEncWriteCoeffs) {
     jpegli::QuantizetoPSNR(cinfo);
+  } else if (m->trellis_rdoq && cinfo->global_state != jpegli::kEncWriteCoeffs) {
+    jpegli::TrellisQuantizeCoeffs(cinfo);
   }
 
   const bool tokens_done = jpegli::IsStreamingSupported(cinfo);
@@ -1412,6 +1468,9 @@ void jpegli_finish_compress(j_compress_ptr cinfo) {
       tokens_done && !FROM_JPEGLI_BOOL(cinfo->optimize_coding);
 
   if (!tokens_done) {
+    if (m->progressive_level >= 3 && cinfo->progressive_mode) {
+      jpegli::OptimizeProgressiveScanScript(cinfo);
+    }
     jpegli::TokenizeJpeg(cinfo);
   }
 
@@ -1453,5 +1512,14 @@ void jpegli_destroy_compress(j_compress_ptr cinfo) {
 
 void jpegli_set_color_shift_correction(j_compress_ptr cinfo, float factor) {
   CheckState(cinfo, jpegli::kEncStart);
+  factor = std::max(0.0f, std::min(1.0f, factor));
+  if (factor >= 0.95f) {
+    factor = 1.0f;
+  }
   cinfo->master->color_shift_correction = factor;
+}
+
+void jpegli_set_chroma_ac_scale(j_compress_ptr cinfo, float scale) {
+  CheckState(cinfo, jpegli::kEncStart);
+  cinfo->master->chroma_ac_scale = std::max(0.25f, std::min(2.0f, scale));
 }

@@ -141,7 +141,10 @@ void jpegli_set_input_format(j_compress_ptr cinfo, JpegliDataType data_type,
                              JpegliEndianness endianness);
 
 // Sets adaptive quantization mode:
-// 0 = off, 1 = old behavior, 2 = AQ + visual_energy_correction + energy_based_rdoq (default: 2)
+// 0 = off, 1 = old behavior,
+// 2 = fast consolidated AQ (Spatial AQ + visual_energy_correction +
+//     energy_based_rdoq + wasserstein_quant, default: 2),
+// 3 = mode 2 + full trellis RDOQ + progressive_level 3
 void jpegli_set_adaptive_quantization_mode(j_compress_ptr cinfo, int mode);
 
 // Sets whether or not the encoder uses adaptive quantization for creating more
@@ -166,6 +169,16 @@ void jpegli_enable_energy_based_rdoq(j_compress_ptr cinfo, boolean value);
 // Enables Wasserstein optimal transport quantization and energy conservation.
 void jpegli_enable_wasserstein_quant(j_compress_ptr cinfo, boolean value);
 
+// Enables two-pass sparse-bitmask Viterbi trellis RDOQ using real Huffman
+// AC symbol bit lengths.
+void jpegli_enable_trellis_rdoq(j_compress_ptr cinfo, boolean value);
+
+// Enables spatial text/gradient/edge refinement passes in AQ3 (default: true).
+void jpegli_enable_spatial_refine(j_compress_ptr cinfo, boolean value);
+
+// Sets the rate-distortion lambda for trellis RDOQ (negative = auto default).
+void jpegli_set_trellis_lambda(j_compress_ptr cinfo, float lambda);
+
 // Sets the default progression parameters, where level 0 is sequential, and
 // greater level value means more progression steps. Default is 2.
 void jpegli_set_progressive_level(j_compress_ptr cinfo, int level);
@@ -182,6 +195,10 @@ void jpegli_use_standard_quant_tables(j_compress_ptr cinfo);
 // preventing color shifting and desaturation in fine yellow and warm-colored
 // details caused by asymmetric Cb/Cr quantization and RDOQ zones.
 void jpegli_set_color_shift_correction(j_compress_ptr cinfo, float factor);
+
+// Scales Chroma AC quantization steps (default: 1.0; < 1.0 protects saturated
+// chroma such as red/cyan graphics).
+void jpegli_set_chroma_ac_scale(j_compress_ptr cinfo, float scale);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -335,6 +335,343 @@ Status EncodeJpegToTargetSize(const PackedPixelFile& ppf,
 
 }  // namespace
 
+float DetectSaturatedRedChromaScale(const PackedPixelFile& ppf) {
+  static constexpr int kSaturatedRedCr = 90;
+  static constexpr float kSaturatedRedChromaScale = 0.85f;
+  uint64_t hist[129] = {};
+  uint64_t total = 0;
+  for (const auto& frame : ppf.frames) {
+    const PackedImage& img = frame.color;
+    const size_t nc = img.format.num_channels;
+    if (nc < 3) continue;
+    if (img.format.data_type == JPEGLI_TYPE_UINT8) {
+      const uint8_t* base = reinterpret_cast<const uint8_t*>(img.pixels());
+      for (size_t y = 0; y < img.ysize; y += 4) {
+        const uint8_t* p = base + y * img.stride;
+        for (size_t x = 0; x < img.xsize; ++x, p += nc) {
+          int cr = 16384 * static_cast<int>(p[0]) -
+                   13720 * static_cast<int>(p[1]) -
+                   2664 * static_cast<int>(p[2]);
+          int mag = ((cr < 0 ? -cr : cr) + 16384) >> 15;
+          if (mag > 128) mag = 128;
+          ++hist[mag];
+        }
+        total += img.xsize;
+      }
+    } else {
+      for (size_t y = 0; y < img.ysize; y += 4) {
+        for (size_t x = 0; x < img.xsize; ++x) {
+          float r = img.GetPixelValue(y, x, 0);
+          float g = img.GetPixelValue(y, x, 1);
+          float b = img.GetPixelValue(y, x, 2);
+          float cr = 255.0f * (0.5f * r - 0.418688f * g - 0.081312f * b);
+          int mag = static_cast<int>(std::abs(cr) + 0.5f);
+          if (mag > 128) mag = 128;
+          ++hist[mag];
+          ++total;
+        }
+      }
+    }
+  }
+  if (total == 0) return 1.0f;
+  uint64_t below = 0;
+  for (int m = 0; m <= 128; ++m) {
+    below += hist[m];
+    if (below * 100 > total * 99) {
+      return (m >= kSaturatedRedCr) ? kSaturatedRedChromaScale : 1.0f;
+    }
+  }
+  return 1.0f;
+}
+
+float DetectColorShiftCorrection(const PackedPixelFile& ppf, bool is_444,
+                                 bool use_sharpyuv) {
+  auto is_yellow_pixel = [](float r, float g, float b) -> bool {
+    float rg_min = std::min(r, g);
+    return r > 0.25f && (rg_min - b) > 0.15f && std::abs(r - g) < 0.30f;
+  };
+  // Saturated yellow / warm-gold highlights that visibly desaturate to white
+  // when thin 1-2px strands are quantized with Cb's coarser AC table (both in
+  // 4:4:4 and after 4:2:0 box downsampling).
+  auto is_sat_yellow_pixel = [](float r, float g, float b) -> bool {
+    float rg_min = std::min(r, g);
+    return r > 0.35f && (rg_min - b) > 0.22f && std::abs(r - g) < 0.35f;
+  };
+  auto rgb_to_cb = [](float r, float g, float b) -> float {
+    return -0.168736f * r - 0.331264f * g + 0.5f * b;
+  };
+  auto rgb_to_cr = [](float r, float g, float b) -> float {
+    return 0.5f * r - 0.418688f * g - 0.081312f * b;
+  };
+
+  // Global yellow pixel fraction (baseline rule for all modes).
+  float yellow_pixels = 0.0f;
+  float total_pixels = 0.0f;
+  for (const auto& frame : ppf.frames) {
+    const PackedImage& img = frame.color;
+    if (img.format.num_channels < 3) continue;
+    size_t stride_y = std::max<size_t>(1, img.ysize / 128);
+    size_t stride_x = std::max<size_t>(1, img.xsize / 128);
+    for (size_t y = 0; y < img.ysize; y += stride_y) {
+      for (size_t x = 0; x < img.xsize; x += stride_x) {
+        float r = img.GetPixelValue(y, x, 0);
+        float g = img.GetPixelValue(y, x, 1);
+        float b = img.GetPixelValue(y, x, 2);
+        if (is_yellow_pixel(r, g, b)) {
+          yellow_pixels += 1.0f;
+        }
+        total_pixels += 1.0f;
+      }
+    }
+  }
+  float global_csc = 0.0f;
+  if (total_pixels > 0.0f) {
+    float ratio = yellow_pixels / total_pixels;
+    global_csc = std::max(0.0f, std::min(1.0f, (ratio - 0.01f) * 4.0f));
+  }
+  if (is_444) {
+    // Cap flat/global yellow boost in 4:4:4 so large smooth yellow areas do
+    // not over-allocate Cb blocks; thin HF yellow and vivid HF Cb below can
+    // still raise protection up to 1.0.
+    global_csc = std::min(global_csc, 0.45f);
+  }
+  if (use_sharpyuv && !is_444) {
+    return (global_csc >= 0.95f) ? 1.0f : global_csc;
+  }
+
+  // Detect thin 1-2px saturated yellow strands/highlights and vivid
+  // negative-Cb (yellow/green/cyan) HF edges where Cb's 1.5-3x coarser AC
+  // quant matrix bleaches fine chroma detail to white/gray. Applies to both
+  // 4:4:4 and non-sharp_yuv subsampled modes.
+  uint64_t thin_yellow_cells = 0;
+  uint64_t neg_cb_hf_cells = 0;
+  uint64_t all_cb_hf_cells = 0;
+  uint64_t total_cells = 0;
+  std::vector<float> cb_cur;
+  std::vector<float> cb_next;
+  std::vector<float> cr_cur;
+  std::vector<float> cr_next;
+  std::vector<float> cb_min_cur;
+  std::vector<float> spread_cur;
+  std::vector<uint8_t> sat_y_cnt_cur;
+  for (const auto& frame : ppf.frames) {
+    const PackedImage& img = frame.color;
+    if (img.format.num_channels < 3 || img.xsize < 2 || img.ysize < 2) continue;
+    const size_t cw = img.xsize / 2;
+    const size_t ch = img.ysize / 2;
+    const size_t row_stride = std::max<size_t>(1, ch / 128);
+    cb_cur.resize(cw);
+    cb_next.resize(cw);
+    cr_cur.resize(cw);
+    cr_next.resize(cw);
+    cb_min_cur.resize(cw);
+    spread_cur.resize(cw);
+    sat_y_cnt_cur.resize(cw);
+
+    const bool is_u8 = (img.format.data_type == JPEGLI_TYPE_UINT8);
+    const size_t nc = img.format.num_channels;
+    if (is_u8) {
+      // Pure fixed-point integer path (scale = 255 * 256 = 65280) to avoid
+      // per-pixel float conversions on large 8-bit RGB images.
+      const uint8_t* u8_base = reinterpret_cast<const uint8_t*>(img.pixels());
+      std::vector<int32_t> cb_i_cur(cw);
+      std::vector<int32_t> cb_i_next(cw);
+      std::vector<int32_t> cr_i_cur(cw);
+      std::vector<int32_t> cr_i_next(cw);
+      std::vector<int32_t> cb_i_min(cw);
+      std::vector<int32_t> sp_i_cur(cw);
+      const size_t step2 = 2 * nc;
+
+      auto is_sat_y_u8 = [](int r, int g, int b) -> uint8_t {
+        int rg_min = r < g ? r : g;
+        int diff_rg = r - g;
+        if (diff_rg < 0) diff_rg = -diff_rg;
+        return (r >= 90 && (rg_min - b) >= 57 && diff_rg <= 89) ? 1 : 0;
+      };
+      auto scan_u8_row = [&](size_t cy, int32_t* cb_out, int32_t* cr_out,
+                             int32_t* cb_min_out, int32_t* sp_out,
+                             uint8_t* y_cnt_out) {
+        const uint8_t* p0 = u8_base + (2 * cy) * img.stride;
+        const uint8_t* p1 = p0 + img.stride;
+        for (size_t cx = 0; cx < cw; ++cx, p0 += step2, p1 += step2) {
+          int r00 = p0[0], g00 = p0[1], b00 = p0[2];
+          int r01 = p0[nc], g01 = p0[nc + 1], b01 = p0[nc + 2];
+          int r10 = p1[0], g10 = p1[1], b10 = p1[2];
+          int r11 = p1[nc], g11 = p1[nc + 1], b11 = p1[nc + 2];
+          int cb00 = -43 * r00 - 85 * g00 + 128 * b00;
+          int cb01 = -43 * r01 - 85 * g01 + 128 * b01;
+          int cb10 = -43 * r10 - 85 * g10 + 128 * b10;
+          int cb11 = -43 * r11 - 85 * g11 + 128 * b11;
+          cb_out[cx] = (cb00 + cb01 + cb10 + cb11) >> 2;
+          int cr00 = 128 * r00 - 107 * g00 - 21 * b00;
+          int cr01 = 128 * r01 - 107 * g01 - 21 * b01;
+          int cr10 = 128 * r10 - 107 * g10 - 21 * b10;
+          int cr11 = 128 * r11 - 107 * g11 - 21 * b11;
+          cr_out[cx] = (cr00 + cr01 + cr10 + cr11) >> 2;
+          if (cb_min_out || sp_out) {
+            int mn = std::min(std::min(cb00, cb01), std::min(cb10, cb11));
+            int mx = std::max(std::max(cb00, cb01), std::max(cb10, cb11));
+            if (cb_min_out) cb_min_out[cx] = mn;
+            if (sp_out) sp_out[cx] = mx - mn;
+          }
+          if (y_cnt_out) {
+            y_cnt_out[cx] = is_sat_y_u8(r00, g00, b00) +
+                            is_sat_y_u8(r01, g01, b01) +
+                            is_sat_y_u8(r10, g10, b10) +
+                            is_sat_y_u8(r11, g11, b11);
+          }
+        }
+      };
+
+      for (size_t cy = 0; cy < ch; cy += row_stride) {
+        scan_u8_row(cy, cb_i_cur.data(), cr_i_cur.data(), cb_i_min.data(),
+                    sp_i_cur.data(), sat_y_cnt_cur.data());
+        const bool has_next = (cy + 1 < ch);
+        if (has_next) {
+          scan_u8_row(cy + 1, cb_i_next.data(), cr_i_next.data(), nullptr,
+                      nullptr, nullptr);
+        }
+        for (size_t cx = 0; cx < cw; ++cx) {
+          ++total_cells;
+          const uint8_t ycnt = sat_y_cnt_cur[cx];
+          if (ycnt > 0 && (ycnt < 4 || sp_i_cur[cx] > 2611)) {
+            ++thin_yellow_cells;
+          }
+          int32_t cb_hf = 0;
+          int32_t cr_hf = 0;
+          if (cx + 1 < cw) {
+            int32_t dcb = cb_i_cur[cx + 1] - cb_i_cur[cx];
+            int32_t dcr = cr_i_cur[cx + 1] - cr_i_cur[cx];
+            cb_hf = dcb < 0 ? -dcb : dcb;
+            cr_hf = dcr < 0 ? -dcr : dcr;
+          }
+          if (has_next) {
+            int32_t dcb = cb_i_next[cx] - cb_i_cur[cx];
+            int32_t dcr = cr_i_next[cx] - cr_i_cur[cx];
+            if (dcb < 0) dcb = -dcb;
+            if (dcr < 0) dcr = -dcr;
+            if (dcb > cb_hf) cb_hf = dcb;
+            if (dcr > cr_hf) cr_hf = dcr;
+          }
+          if (cb_hf > 3917) {
+            ++all_cb_hf_cells;
+          }
+          if (cb_hf > 6528 && cb_hf * 20 >= cr_hf * 17 &&
+              cb_i_min[cx] < -11750) {
+            ++neg_cb_hf_cells;
+          }
+        }
+      }
+      continue;
+    }
+
+    auto scan_cell_row = [&](size_t cy, float* cb_out, float* cr_out,
+                             float* cb_min_out, float* sp_out,
+                             uint8_t* y_cnt_out) {
+      const size_t y0 = 2 * cy;
+      const size_t y1 = y0 + 1;
+      for (size_t cx = 0; cx < cw; ++cx) {
+        const size_t x0 = 2 * cx;
+        const size_t x1 = x0 + 1;
+        float r00 = img.GetPixelValue(y0, x0, 0);
+        float g00 = img.GetPixelValue(y0, x0, 1);
+        float b00 = img.GetPixelValue(y0, x0, 2);
+        float r01 = img.GetPixelValue(y0, x1, 0);
+        float g01 = img.GetPixelValue(y0, x1, 1);
+        float b01 = img.GetPixelValue(y0, x1, 2);
+        float r10 = img.GetPixelValue(y1, x0, 0);
+        float g10 = img.GetPixelValue(y1, x0, 1);
+        float b10 = img.GetPixelValue(y1, x0, 2);
+        float r11 = img.GetPixelValue(y1, x1, 0);
+        float g11 = img.GetPixelValue(y1, x1, 1);
+        float b11 = img.GetPixelValue(y1, x1, 2);
+        float cb00 = rgb_to_cb(r00, g00, b00);
+        float cb01 = rgb_to_cb(r01, g01, b01);
+        float cb10 = rgb_to_cb(r10, g10, b10);
+        float cb11 = rgb_to_cb(r11, g11, b11);
+        cb_out[cx] = 0.25f * (cb00 + cb01 + cb10 + cb11);
+        float cr00 = rgb_to_cr(r00, g00, b00);
+        float cr01 = rgb_to_cr(r01, g01, b01);
+        float cr10 = rgb_to_cr(r10, g10, b10);
+        float cr11 = rgb_to_cr(r11, g11, b11);
+        cr_out[cx] = 0.25f * (cr00 + cr01 + cr10 + cr11);
+        if (cb_min_out || sp_out) {
+          float mn = std::min(std::min(cb00, cb01), std::min(cb10, cb11));
+          float mx = std::max(std::max(cb00, cb01), std::max(cb10, cb11));
+          if (cb_min_out) cb_min_out[cx] = mn;
+          if (sp_out) sp_out[cx] = mx - mn;
+        }
+        if (y_cnt_out) {
+          uint8_t cnt = (is_sat_yellow_pixel(r00, g00, b00) ? 1 : 0) +
+                        (is_sat_yellow_pixel(r01, g01, b01) ? 1 : 0) +
+                        (is_sat_yellow_pixel(r10, g10, b10) ? 1 : 0) +
+                        (is_sat_yellow_pixel(r11, g11, b11) ? 1 : 0);
+          y_cnt_out[cx] = cnt;
+        }
+      }
+    };
+
+    for (size_t cy = 0; cy < ch; cy += row_stride) {
+      scan_cell_row(cy, cb_cur.data(), cr_cur.data(), cb_min_cur.data(),
+                    spread_cur.data(), sat_y_cnt_cur.data());
+      const bool has_next = (cy + 1 < ch);
+      if (has_next) {
+        scan_cell_row(cy + 1, cb_next.data(), cr_next.data(), nullptr, nullptr,
+                      nullptr);
+      }
+      for (size_t cx = 0; cx < cw; ++cx) {
+        ++total_cells;
+        const uint8_t ycnt = sat_y_cnt_cur[cx];
+        if (ycnt > 0 && (ycnt < 4 || spread_cur[cx] > 0.04f)) {
+          ++thin_yellow_cells;
+        }
+        float cb_hf = 0.0f;
+        float cr_hf = 0.0f;
+        if (cx + 1 < cw) {
+          cb_hf = std::max(cb_hf, std::abs(cb_cur[cx + 1] - cb_cur[cx]));
+          cr_hf = std::max(cr_hf, std::abs(cr_cur[cx + 1] - cr_cur[cx]));
+        }
+        if (has_next) {
+          cb_hf = std::max(cb_hf, std::abs(cb_next[cx] - cb_cur[cx]));
+          cr_hf = std::max(cr_hf, std::abs(cr_next[cx] - cr_cur[cx]));
+        }
+        if (cb_hf > 0.06f) {
+          ++all_cb_hf_cells;
+        }
+        if (cb_hf > 0.10f && cb_hf >= 0.85f * cr_hf &&
+            cb_min_cur[cx] < -0.18f) {
+          ++neg_cb_hf_cells;
+        }
+      }
+    }
+  }
+
+  float thin_y_csc = 0.0f;
+  float neg_cb_csc = 0.0f;
+  if (total_cells > 0) {
+    const float inv_total = 1.0f / static_cast<float>(total_cells);
+    const float thin_ratio =
+        static_cast<float>(thin_yellow_cells) * inv_total;
+    if (thin_ratio > 0.001f) {
+      thin_y_csc =
+          std::min(1.0f, std::sqrt((thin_ratio - 0.001f) / 0.018f));
+    }
+    const float neg_cb_ratio =
+        static_cast<float>(neg_cb_hf_cells) * inv_total;
+    const float all_cb_ratio =
+        static_cast<float>(all_cb_hf_cells) * inv_total;
+    if (neg_cb_ratio > 0.005f && all_cb_ratio < 0.50f) {
+      neg_cb_csc = std::min(
+          0.75f, 0.75f * std::sqrt((neg_cb_ratio - 0.005f) / 0.08f));
+    }
+  }
+  float csc = std::max(global_csc, std::max(thin_y_csc, neg_cb_csc));
+  if (csc >= 0.95f) {
+    csc = 1.0f;
+  }
+  return csc;
+}
+
 Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
                   ThreadPool* pool, std::vector<uint8_t>* compressed) {
   if (jpeg_settings.libjpeg_quality > 0) {
@@ -487,8 +824,14 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
       jpegli_enable_energy_based_rdoq(
           &cinfo, jpeg_settings.energy_based_rdoq ? TRUE : FALSE);
     }
-    if (jpeg_settings.wasserstein_quant) {
-      jpegli_enable_wasserstein_quant(&cinfo, TRUE);
+    jpegli_enable_wasserstein_quant(
+        &cinfo, jpeg_settings.wasserstein_quant ? TRUE : FALSE);
+    jpegli_enable_trellis_rdoq(&cinfo,
+                               jpeg_settings.trellis_rdoq ? TRUE : FALSE);
+    jpegli_enable_spatial_refine(&cinfo,
+                                 jpeg_settings.spatial_refine ? TRUE : FALSE);
+    if (jpeg_settings.trellis_lambda >= 0.0f) {
+      jpegli_set_trellis_lambda(&cinfo, jpeg_settings.trellis_lambda);
     }
     jpegli_set_adaptive_quantization_scale(&cinfo, jpeg_settings.aq_scale);
     if (jpeg_settings.use_sharpyuv) {
@@ -497,6 +840,14 @@ Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
     if (jpeg_settings.color_shift_correction >= 0.0f) {
       jpegli_set_color_shift_correction(&cinfo,
                                         jpeg_settings.color_shift_correction);
+    }
+    float chroma_ac_scale = jpeg_settings.chroma_ac_scale;
+    if (chroma_ac_scale < 0.0f && !jpeg_settings.xyb &&
+        !jpeg_settings.use_std_quant_tables) {
+      chroma_ac_scale = DetectSaturatedRedChromaScale(ppf);
+    }
+    if (chroma_ac_scale > 0.0f && chroma_ac_scale != 1.0f) {
+      jpegli_set_chroma_ac_scale(&cinfo, chroma_ac_scale);
     }
     if (jpeg_settings.psnr_target > 0.0) {
       jpegli_set_psnr(&cinfo, jpeg_settings.psnr_target,

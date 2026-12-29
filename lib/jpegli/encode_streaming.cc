@@ -119,7 +119,8 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
   int32_t* symbols = m->block_tmp + DCTSIZE2;
   int32_t* nonzero_idx = m->block_tmp + 3 * DCTSIZE2;
   coeff_t* JPEGLI_RESTRICT last_dc_coeff = m->last_dc_coeff;
-  bool adaptive_quant = m->use_adaptive_quantization && m->psnr_target == 0;
+  const bool pass1_raw = (m->psnr_target > 0 || m->trellis_rdoq);
+  bool adaptive_quant = m->use_adaptive_quantization && !pass1_raw;
   JBLOCKARRAY blocks[kMaxComponents];
   if (kMode == kStreamingModeCoefficients) {
     for (int c = 0; c < cinfo->num_components; ++c) {
@@ -159,6 +160,19 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
   }
   HuffmanCodeTable* dc_code = nullptr;
   HuffmanCodeTable* ac_code = nullptr;
+  HWY_ALIGN float clip_qmc_buf[DCTSIZE2];
+  const float* luma_clip_qmc = nullptr;
+  if (pass1_raw && m->trellis_rdoq && m->wasserstein_quant &&
+      cinfo->num_components > 0) {
+    const jpeg_component_info* ycomp = &cinfo->comp_info[0];
+    if (cinfo->quant_tbl_ptrs[ycomp->quant_tbl_no] != nullptr) {
+      const JQUANT_TBL* qt = cinfo->quant_tbl_ptrs[ycomp->quant_tbl_no];
+      for (int k = 0; k < DCTSIZE2; ++k) {
+        clip_qmc_buf[k] = 8.0f / static_cast<float>(qt->quantval[k]);
+      }
+      luma_clip_qmc = clip_qmc_buf;
+    }
+  }
   const size_t qf_stride = m->quant_field.stride();
   for (int mcu_x = 0; mcu_x < xsize_mcus; ++mcu_x) {
     for (int c = 0; c < cinfo->num_components; ++c) {
@@ -168,6 +182,7 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
         ac_code = &m->coding_tables[m->context_map[c + 4]];
       }
       float* JPEGLI_RESTRICT qmc = m->quant_mul[c];
+      const float* clip_qmc = (c == 0) ? luma_clip_qmc : nullptr;
       const size_t stride = m->raw_data[c]->stride();
       const int h_factor = m->h_factor[c];
       const float* zero_bias_offset = m->zero_bias_offset[c];
@@ -191,10 +206,15 @@ void ProcessiMCURow(j_compress_ptr cinfo) {
             aq_strength = qf[iy * qf_stride + bx * h_factor];
           }
           const float* pixels = imcu_start[c] + (iy * stride + bx) * DCTSIZE;
+          if (pass1_raw && m->text_block_map[c] != nullptr) {
+            m->text_block_map[c][by * comp->width_in_blocks + bx] =
+                ComputeTextBlockFlags(pixels, stride, c == 0);
+          }
           ComputeCoefficientBlock(pixels, stride, qmc, last_dc_coeff[c],
                                   aq_strength, zero_bias_offset, zero_bias_mul,
-                                  m->energy_based_rdoq, m->wasserstein_quant,
-                                  m->dct_buffer, block);
+                                  pass1_raw ? false : m->energy_based_rdoq,
+                                  pass1_raw ? false : m->wasserstein_quant,
+                                  m->dct_buffer, block, clip_qmc);
           if (kMode == kStreamingModeCoefficients) {
             JCOEF* JPEGLI_RESTRICT cblock = &blocks[c][iy][bx][0];
             HWY_ALIGN JCOEF t[DCTSIZE2];

@@ -306,15 +306,15 @@ void QuantizeBlock(const float* dct, const float* qmc, float aq_strength,
     max_deadzone = 0.70f + 0.75f * shadow_ratio;
   }
 
-  float orig_ac_energy = ac_energy;
-  float remaining_ac_energy = ac_energy;
-
-  // Darker blocks have higher perceptual sensitivity to transport error and
-  // energy loss (Weber-Fechner effect in low light). Scale up Wasserstein
-  // transport protection and AC energy retention in shadows.
+  // Darker Luma blocks have higher perceptual sensitivity to transport error
+  // and contrast loss. Restrict to Luma (zero_bias_offset[63] > 0.585f) so
+  // saturated Cb/Cr < 96 blocks are not misclassified as dark shadows.
+  // Brightness modulation is already handled once by GammaModulation in
+  // ComputeAdaptiveQuantField, so only shadow darkness is applied here.
+  const bool is_luma = (zero_bias_offset[63] > 0.585f);
   float darkness = 0.0f;
-  if (wasserstein_quant && dct[0] < 96.0f) {
-    darkness = (96.0f - std::max(0.0f, dct[0])) / 96.0f;
+  if (wasserstein_quant && is_luma && dct[0] < 64.0f) {
+    darkness = (64.0f - std::max(0.0f, dct[0])) / 64.0f;
   }
 
   // Only apply aggressive dead-zoning to trailing coefficients backwards from
@@ -328,44 +328,257 @@ void QuantizeBlock(const float* dct, const float* qmc, float aq_strength,
         zero_bias_offset[k] + zero_bias_mul[k] * effective_aq;
     aggr_threshold = std::min(aggr_threshold, max_deadzone);
 
-    if (wasserstein_quant) {
-      // Precomputed Sobolev H^-1 transport weights:
-      // 1.0f / std::sqrt(1.0f + 0.15f * (u * u + v * v)) for u=k/8, v=k%8.
+    if (wasserstein_quant && is_luma) {
+      // Precomputed Sobolev H^-1 / 2-Wasserstein radial transport weights:
+      // 1.0f / std::sqrt(1.0f + 0.10f * (u * u + v * v)) for u=k/8, v=k%8.
       static constexpr float kTransportW[DCTSIZE2] = {
-          1.0f, 0.932504833f, 0.790569425f, 0.652328074f, 0.542326152f, 0.458831459f, 0.395284712f, 0.34606427f,
-          0.932504833f, 0.877058029f, 0.755928934f, 0.632455528f, 0.530744851f, 0.451753944f, 0.390732318f, 0.342997164f,
-          0.790569425f, 0.755928934f, 0.674199879f, 0.582222521f, 0.5f, 0.432337672f, 0.377964467f, 0.334263116f,
-          0.652328074f, 0.632455528f, 0.582222521f, 0.519875228f, 0.458831459f, 0.404888153f, 0.359210581f, 0.321080625f,
-          0.542326152f, 0.530744851f, 0.5f, 0.458831459f, 0.415227383f, 0.373978794f, 0.33709994f, 0.304997146f,
-          0.458831459f, 0.451753944f, 0.432337672f, 0.404888153f, 0.373978794f, 0.342997164f, 0.313882411f, 0.287479788f,
-          0.395284712f, 0.390732318f, 0.377964467f, 0.359210581f, 0.33709994f, 0.313882411f, 0.291111261f, 0.269679934f,
-          0.34606427f, 0.342997164f, 0.334263116f, 0.321080625f, 0.304997146f, 0.287479788f, 0.269679934f, 0.252377212f,
+          1.0000000f, 0.9534626f, 0.8451543f, 0.7254763f, 0.6201737f, 0.5345225f, 0.4662524f, 0.4116935f,
+          0.9534626f, 0.9128709f, 0.8164966f, 0.7071068f, 0.6085806f, 0.5270463f, 0.4612656f, 0.4082483f,
+          0.8451543f, 0.8164966f, 0.7453560f, 0.6593805f, 0.5773503f, 0.5063697f, 0.4472136f, 0.3984095f,
+          0.7254763f, 0.7071068f, 0.6593805f, 0.5976143f, 0.5345225f, 0.4767313f, 0.4264014f, 0.3834825f,
+          0.6201737f, 0.6085806f, 0.5773503f, 0.5345225f, 0.4879500f, 0.4428074f, 0.4016097f, 0.3651484f,
+          0.5345225f, 0.5270463f, 0.5063697f, 0.4767313f, 0.4428074f, 0.4082483f, 0.3752933f, 0.3450328f,
+          0.4662524f, 0.4612656f, 0.4472136f, 0.4264014f, 0.4016097f, 0.3752933f, 0.3492151f, 0.3244428f,
+          0.4116935f, 0.4082483f, 0.3984095f, 0.3834825f, 0.3651484f, 0.3450328f, 0.3244428f, 0.3042903f,
       };
-      // Tighter deadzone threshold for low frequencies; scale up strength in darker blocks
-      float transport_scale = 0.35f + 0.40f * darkness;
+      float transport_scale = 0.40f + 0.15f * darkness;
       aggr_threshold *= (1.0f - transport_scale * kTransportW[k]);
-
-      // Energy mass conservation: if removing this coefficient drops total AC energy
-      // below the floor, preserve it to prevent texture/gradient flattening.
-      // In darker blocks, increase energy retention floor up to 85% to preserve subtle shadows.
-      float energy_floor = 0.65f + 0.20f * darkness;
-      float min_energy = 1.0f - 0.75f * darkness;
-      float coef_energy = qval[k] * qval[k];
-      if (orig_ac_energy > min_energy &&
-          (remaining_ac_energy - coef_energy) < energy_floor * orig_ac_energy) {
-        break;
-      }
     }
 
     if (std::abs(qval[k]) < aggr_threshold) {
-      if (wasserstein_quant) {
-        remaining_ac_energy -= qval[k] * qval[k];
-      }
       block[k] = 0;
     } else {
       break;
     }
   }
+}
+
+
+// Clipped-boundary (pure white Y >= 254.5 and pure black Y <= 0.5) POCS
+// continuation for Luma blocks containing saturated white/black next to
+// contrasting content. Since decoders clamp reconstructed samples to [0, 255],
+// allowing clipped pixels to overshoot/undershoot absorbs Gibbs ringing and
+// suppresses salt-and-pepper / chroma speckles on text and sharp graphics.
+JPEGLI_INLINE void ContinueWhiteClipLuma(const float* JPEGLI_RESTRICT pixels,
+                                         size_t stride,
+                                         const float* JPEGLI_RESTRICT qmc,
+                                         float* JPEGLI_RESTRICT dct,
+                                         float* JPEGLI_RESTRICT scratch_space) {
+  // Fast SIMD check: >95% of blocks contain zero pure-white pixels.
+  const HWY_CAPPED(float, 8) d8;
+  const auto white_thresh = Set(d8, 254.5f);
+  bool any_white = false;
+  for (int y = 0; y < 8; ++y) {
+    const float* row = pixels + y * stride;
+    for (size_t x = 0; x < 8; x += Lanes(d8)) {
+      if (!AllFalse(d8, Ge(LoadU(d8, row + x), white_thresh))) {
+        any_white = true;
+        break;
+      }
+    }
+    if (any_white) break;
+  }
+  if (!any_white) {
+    TransformFromPixels(pixels, stride, dct, scratch_space);
+    return;
+  }
+  int white_count = 0;
+  float vmin = 255.0f;
+  HWY_ALIGN float target[64];
+  uint8_t clip_type[64];  // 0 = normal, 1 = pure white
+  for (int y = 0; y < 8; ++y) {
+    const float* row = pixels + y * stride;
+    for (int x = 0; x < 8; ++x) {
+      float v = row[x];
+      target[y * 8 + x] = v;
+      if (v < vmin) vmin = v;
+      if (v >= 254.5f) {
+        clip_type[y * 8 + x] = 1;
+        white_count++;
+      } else {
+        clip_type[y * 8 + x] = 0;
+      }
+    }
+  }
+  const bool use_white = (white_count >= 2 && white_count < 64 && vmin <= 235.0f);
+  if (!use_white) {
+    TransformFromPixels(pixels, stride, dct, scratch_space);
+    return;
+  }
+  // Cap overshoot proportionally to the quantization step so high-Q blocks
+  // never risk DC overflow while mid/low-Q blocks absorb full ringing.
+  const float step_ref = 8.0f / std::max(0.01f, qmc[9]);
+  const float max_white = 255.0f + std::min(125.0f, 5.0f * step_ref);
+  static constexpr float kIdctBasis[8][8] = {
+      {1.000000f,  1.000000f,  1.000000f,  1.000000f,  1.000000f,  1.000000f,  1.000000f,  1.000000f},
+      {1.387039f,  1.175876f,  0.785695f,  0.275899f, -0.275899f, -0.785695f, -1.175876f, -1.387039f},
+      {1.306563f,  0.541196f, -0.541196f, -1.306563f, -1.306563f, -0.541196f,  0.541196f,  1.306563f},
+      {1.175876f, -0.275899f, -1.387039f, -0.785695f,  0.785695f,  1.387039f,  0.275899f, -1.175876f},
+      {1.000000f, -1.000000f, -1.000000f,  1.000000f,  1.000000f, -1.000000f, -1.000000f,  1.000000f},
+      {0.785695f, -1.387039f,  0.275899f,  1.175876f, -1.175876f, -0.275899f,  1.387039f, -0.785695f},
+      {0.541196f, -1.306563f,  1.306563f, -0.541196f, -0.541196f,  1.306563f, -1.306563f,  0.541196f},
+      {0.275899f, -0.785695f,  1.175876f, -1.387039f,  1.387039f, -1.175876f,  0.785695f, -0.275899f},
+  };
+  for (int iter = 0; iter < 3; ++iter) {
+    TransformFromPixels(target, 8, dct, scratch_space);
+    float dq[64];
+    dq[0] = 128.0f + std::round((dct[0] - 128.0f) * qmc[0]) / qmc[0];
+    for (int k = 1; k < 64; ++k) {
+      dq[k] = std::round(dct[k] * qmc[k]) / qmc[k];
+    }
+    float tmp_row[64];
+    for (int v = 0; v < 8; ++v) {
+      for (int x = 0; x < 8; ++x) {
+        float sum = 0.0f;
+        for (int u = 0; u < 8; ++u) {
+          sum += dq[v * 8 + u] * kIdctBasis[u][x];
+        }
+        tmp_row[v * 8 + x] = sum;
+      }
+    }
+    for (int y = 0; y < 8; ++y) {
+      for (int x = 0; x < 8; ++x) {
+        if (clip_type[y * 8 + x] != 1) continue;
+        float sum = 0.0f;
+        for (int v = 0; v < 8; ++v) {
+          sum += tmp_row[v * 8 + x] * kIdctBasis[v][y];
+        }
+        if (sum > target[y * 8 + x]) {
+          target[y * 8 + x] = std::min(sum, max_white);
+        }
+      }
+    }
+  }
+  TransformFromPixels(target, 8, dct, scratch_space);
+}
+
+// Pixel-domain detector for sharp text / UI / graphic edges sitting on flat
+// backgrounds (high dynamic range + sharp 1-pixel step + flat neighbor pairs
+// in both directions). Bits 0..6 store text confidence (0..127); bit 7 (0x80)
+// marks Luma blocks with clipped pure-white/pure-black boundaries.
+JPEGLI_INLINE uint8_t ComputeTextBlockFlags(const float* JPEGLI_RESTRICT pixels,
+                                            size_t stride, bool is_luma) {
+  const HWY_CAPPED(float, 8) df;
+  const size_t N = Lanes(df);
+  auto v_min = LoadU(df, pixels);
+  auto v_max = v_min;
+  int white_count = 0;
+  int black_count = 0;
+  const auto v_white = Set(df, 254.5f);
+  const auto v_black = Set(df, 0.5f);
+  for (int y = 0; y < 8; ++y) {
+    const float* row = pixels + y * stride;
+    for (size_t x = 0; x < 8; x += N) {
+      const auto v = LoadU(df, row + x);
+      v_min = Min(v_min, v);
+      v_max = Max(v_max, v);
+      if (is_luma) {
+        white_count += static_cast<int>(CountTrue(df, Ge(v, v_white)));
+        black_count += static_cast<int>(CountTrue(df, Le(v, v_black)));
+      }
+    }
+  }
+  const float vmin = GetLane(MinOfLanes(df, v_min));
+  const float vmax = GetLane(MaxOfLanes(df, v_max));
+  uint8_t clip_flag = 0;
+  if (is_luma) {
+    bool has_w = (white_count >= 2 && white_count < 64 && vmin <= 235.0f);
+    bool has_b = (black_count >= 8 && black_count < 64 && vmax >= 48.0f);
+    if (has_w || has_b) clip_flag = 0x80;
+  }
+  const float range = vmax - vmin;
+  const float min_edge_range = is_luma ? 32.0f : 22.0f;
+  if (range <= min_edge_range) return clip_flag;
+
+  const float flat_eps = is_luma ? 2.5f : 2.0f;
+  const float lap_eps = is_luma ? 3.5f : 2.5f;
+  const auto v_flat_eps = Set(df, flat_eps);
+  const auto v_lap_eps = Set(df, lap_eps);
+  const auto v_two = Set(df, 2.0f);
+  int h_flat = 0;
+  int v_flat = 0;
+  int smooth_lap = 0;
+  auto v_max_jump = Zero(df);
+
+  // Cache 8x8 block rows at offset +1 (blk[y][1..8]) with 1-element borders
+  // at [0] and [9] so left/right shifted SIMD loads never copy or go OOB.
+  HWY_ALIGN float blk[8][16];
+  for (int y = 0; y < 8; ++y) {
+    const float* row = pixels + y * stride;
+    for (size_t x = 0; x < 8; x += N) {
+      StoreU(LoadU(df, row + x), df, blk[y] + 1 + x);
+    }
+    blk[y][0] = blk[y][1];
+    blk[y][9] = blk[y][8];
+  }
+  alignas(32) static constexpr float kH7Mask[8] = {1, 1, 1, 1, 1, 1, 1, 0};
+  alignas(32) static constexpr float kH6Mask[8] = {0, 1, 1, 1, 1, 1, 1, 0};
+  const auto v_zero = Zero(df);
+  for (int y = 0; y < 8; ++y) {
+    const float* r = blk[y] + 1;
+    for (size_t x = 0; x < 8; x += N) {
+      const auto r0 = LoadU(df, r + x);
+      const auto r1 = LoadU(df, r + x + 1);
+      const auto hd = Mul(Abs(Sub(r1, r0)), Load(df, kH7Mask + x));
+      h_flat += static_cast<int>(CountTrue(df, Le(hd, v_flat_eps)));
+      v_max_jump = Max(v_max_jump, hd);
+    }
+    --h_flat;  // Exclude masked lane 7.
+  }
+  for (int y = 0; y < 7; ++y) {
+    const float* r0 = blk[y] + 1;
+    const float* r1 = blk[y + 1] + 1;
+    for (size_t x = 0; x < 8; x += N) {
+      const auto vd = Abs(Sub(LoadU(df, r1 + x), LoadU(df, r0 + x)));
+      v_flat += static_cast<int>(CountTrue(df, Le(vd, v_flat_eps)));
+      v_max_jump = Max(v_max_jump, vd);
+    }
+  }
+  const float max_jump = GetLane(MaxOfLanes(df, v_max_jump));
+
+  // 2nd-derivative (Laplacian) smoothness catches both flat areas and smooth
+  // sloping gradients meeting a sharp edge or corner inside the 8x8 block.
+  for (int y = 0; y < 8; ++y) {
+    const float* rm = blk[y > 0 ? y - 1 : 0] + 1;
+    const float* r0 = blk[y] + 1;
+    const float* rp = blk[y < 7 ? y + 1 : 7] + 1;
+    const bool inner_y = (y > 0 && y < 7);
+    for (size_t x = 0; x < 8; x += N) {
+      const auto vc = LoadU(df, r0 + x);
+      const auto two_vc = Mul(v_two, vc);
+      const auto v_left = LoadU(df, r0 + x - 1);
+      const auto v_right = LoadU(df, r0 + x + 1);
+      const auto lh =
+          Mul(Abs(Sub(Add(v_left, v_right), two_vc)), Load(df, kH6Mask + x));
+      const auto lv =
+          inner_y ? Abs(Sub(Add(LoadU(df, rm + x), LoadU(df, rp + x)), two_vc))
+                  : v_zero;
+      smooth_lap += static_cast<int>(
+          CountTrue(df, And(Le(lh, v_lap_eps), Le(lv, v_lap_eps))));
+    }
+  }
+  const float min_edge_jump = is_luma ? 24.0f : 16.0f;
+  uint8_t smooth_edge_flag =
+      (smooth_lap >= 36 && smooth_lap < 60 && max_jump >= min_edge_jump) ? 0x40
+                                                                         : 0;
+
+  const float min_range = is_luma ? 60.0f : 36.0f;
+  const int flat_pairs = h_flat + v_flat;
+  const int min_dir_flat = std::min(h_flat, v_flat);
+  const float min_jump = is_luma ? 48.0f : 28.0f;
+  const int min_flat = is_luma ? 38 : 42;
+  if (range <= min_range || max_jump <= min_jump || flat_pairs <= min_flat ||
+      min_dir_flat < 14) {
+    return static_cast<uint8_t>(clip_flag | smooth_edge_flag);
+  }
+
+  float r_s = std::min(1.0f, (range - min_range) / (is_luma ? 60.0f : 40.0f));
+  float j_s = std::min(1.0f, (max_jump - min_jump) / (is_luma ? 48.0f : 36.0f));
+  float f_s = std::min(1.0f, static_cast<float>(flat_pairs - min_flat) / 24.0f);
+  float d_s = std::min(1.0f, static_cast<float>(min_dir_flat - 13) / 10.0f);
+  float score = r_s * j_s * f_s * d_s;
+  uint8_t s6 = static_cast<uint8_t>(std::round(score * 63.0f));
+  return static_cast<uint8_t>(clip_flag | smooth_edge_flag | (s6 & 0x3F));
 }
 
 template <typename T>
@@ -376,19 +589,26 @@ void ComputeCoefficientBlock(const float* JPEGLI_RESTRICT pixels, size_t stride,
                              const float* zero_bias_mul,
                              bool energy_based_rdoq,
                              bool wasserstein_quant,
-                             float* JPEGLI_RESTRICT tmp, T* block) {
+                             float* JPEGLI_RESTRICT tmp, T* block,
+                             const float* clip_qmc = nullptr) {
   float* JPEGLI_RESTRICT dct = tmp;
   float* JPEGLI_RESTRICT scratch_space = tmp + DCTSIZE2;
-  TransformFromPixels(pixels, stride, dct, scratch_space);
+  if (clip_qmc != nullptr ||
+      (wasserstein_quant && zero_bias_offset[63] > 0.585f)) {
+    ContinueWhiteClipLuma(pixels, stride, clip_qmc ? clip_qmc : qmc, dct,
+                          scratch_space);
+  } else {
+    TransformFromPixels(pixels, stride, dct, scratch_space);
+  }
   QuantizeBlock(dct, qmc, aq_strength, zero_bias_offset, zero_bias_mul,
                 energy_based_rdoq, wasserstein_quant, block);
   // Center DC values around zero.
   static constexpr float kDCBias = 128.0f;
   const float dc = (dct[0] - kDCBias) * qmc[0];
   float dc_threshold = zero_bias_offset[0] + aq_strength * zero_bias_mul[0];
-  if (wasserstein_quant && dct[0] < 96.0f) {
-    float darkness = (96.0f - std::max(0.0f, dct[0])) / 96.0f;
-    dc_threshold *= (1.0f - 0.40f * darkness);
+  if (wasserstein_quant && zero_bias_offset[63] > 0.585f && dct[0] < 64.0f) {
+    float darkness = (64.0f - std::max(0.0f, dct[0])) / 64.0f;
+    dc_threshold *= (1.0f - 0.25f * darkness);
   }
   if (std::abs(dc - last_dc_coeff) < dc_threshold) {
     block[0] = last_dc_coeff;

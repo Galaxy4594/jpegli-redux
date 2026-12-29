@@ -83,6 +83,9 @@ struct jpeg_comp_master {
   bool visual_energy_correction;
   bool energy_based_rdoq;
   bool wasserstein_quant;
+  bool trellis_rdoq;
+  bool spatial_refine;
+  float trellis_lambda;
   float distance;
   int progressive_level;
   size_t xsize_blocks;
@@ -150,7 +153,9 @@ struct jpeg_comp_master {
   float min_distance;
   float max_distance;
   float color_shift_correction;
+  float chroma_ac_scale;
   float aq_scale;
+  uint8_t* text_block_map[jpegli::kMaxComponents];
   jpegli::RowBuffer<float> sharpyuv_workspace[13];
 };
 

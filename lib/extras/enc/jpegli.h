@@ -36,6 +36,9 @@ struct JpegSettings {
   // -1: default based on aq_mode (enabled in mode 2, disabled in mode 0/1). 0: disabled, 1: enabled.
   int energy_based_rdoq = -1;
   bool wasserstein_quant = false;
+  bool trellis_rdoq = false;
+  bool spatial_refine = true;
+  float trellis_lambda = -1.0f;
   // Adaptive quantization scale factor. If negative (default: -1.0f), auto.
   float aq_scale = -1.0f;
   bool use_std_quant_tables = false;
@@ -57,7 +60,21 @@ struct JpegSettings {
   // Factor in [0.0, 1.0] to align Cb quantization and dead-zoning with Cr,
   // preventing color shifting in fine yellow and warm details.
   float color_shift_correction = 1.0f;
+  // Chroma AC step multiplier (< 0.0f = auto saturated-red protection,
+  // 1.0f = neutral, < 1.0f = finer chroma AC steps).
+  float chroma_ac_scale = -1.0f;
 };
+
+// Returns 0.85f when the 99th percentile of |Cr - 128| over every 4th row
+// reaches 90 (saturated red/cyan/magenta content), and 1.0f otherwise.
+float DetectSaturatedRedChromaScale(const PackedPixelFile& ppf);
+
+// Auto-detects Cb-to-Cr quantization alignment factor in [0.0, 1.0] to prevent
+// yellow/warm and vivid negative-Cb HF desaturation in both 4:4:4 and
+// non-sharp_yuv subsampled modes. Values >= 0.95 snap to 1.0 so Cb and Cr share
+// a single chroma DQT table.
+float DetectColorShiftCorrection(const PackedPixelFile& ppf, bool is_444,
+                                 bool use_sharpyuv);
 
 Status EncodeJpeg(const PackedPixelFile& ppf, const JpegSettings& jpeg_settings,
                   ThreadPool* pool, std::vector<uint8_t>* compressed);

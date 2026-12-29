@@ -68,10 +68,10 @@ struct Args {
                             "Chroma subsampling setting.",
                             &settings.chroma_subsampling, &ParseString);
 
-    cmdline->AddOptionValue(
+    opt_progressive_id = cmdline->AddOptionValue(
         'p', "progressive_level", "N",
-        "Progressive level setting. Range: 0 .. 2.\n"
-        "    Default: 2. Higher number is more scans, 0 means sequential.",
+        "Progressive level setting. Range: 0 .. 3.\n"
+        "    Default: 2. 0=sequential, 3=per-component optimal scan search.",
         &settings.progressive_level, &ParseSigned);
 
     cmdline->AddOptionFlag('\0', "xyb", "Convert to XYB colorspace",
@@ -91,8 +91,8 @@ struct Args {
                            &settings.use_sharpyuv, &SetBooleanTrue, 1);
 
     cmdline->AddOptionValue(
-        '\0', "aq_mode", "0|1|2",
-        "Adaptive quantization mode: 0=off, 1=old behavior, 2=AQ+visual_energy_correction (default: 2).",
+        '\0', "aq_mode", "0|1|2|3",
+        "Adaptive quantization mode: 0=off, 1=old behavior, 2=fast consolidated AQ+wd-quant (default: 2), 3=AQ2+trellis_rdoq+p3.",
         &settings.adaptive_quantization_mode, &ParseSigned, 1);
 
     cmdline->AddOptionValue(
@@ -135,10 +135,35 @@ struct Args {
         "Enable Wasserstein optimal transport quantization and energy conservation.",
         &settings.wasserstein_quant, &SetBooleanTrue, 1);
 
-    cmdline->AddOptionFlag(
+    opt_nowd_id = cmdline->AddOptionFlag(
         '\0', "nowasserstein_quant",
         "Disable Wasserstein optimal transport quantization.",
         &settings.wasserstein_quant, &SetBooleanFalse, 1);
+
+    cmdline->AddOptionFlag(
+        '\0', "trellis_rdoq",
+        "Enable sparse-bitmask Viterbi trellis RDOQ using real Huffman AC bit lengths.",
+        &settings.trellis_rdoq, &SetBooleanTrue, 1);
+
+    opt_notrellis_id = cmdline->AddOptionFlag(
+        '\0', "notrellis_rdoq",
+        "Disable Viterbi trellis RDOQ.",
+        &settings.trellis_rdoq, &SetBooleanFalse, 1);
+
+    cmdline->AddOptionValue(
+        '\0', "trellis_lambda", "FLOAT",
+        "Rate-distortion lambda for --trellis_rdoq (default: auto).",
+        &settings.trellis_lambda, &ParseFloat, 1);
+
+    cmdline->AddOptionFlag(
+        '\0', "spatial_refine",
+        "Enable AQ3 spatial text/gradient/edge refinement (default: on in AQ3).",
+        &settings.spatial_refine, &SetBooleanTrue, 1);
+
+    cmdline->AddOptionFlag(
+        '\0', "nospatial_refine",
+        "Disable AQ3 spatial refinement passes (faster AQ3).",
+        &settings.spatial_refine, &SetBooleanFalse, 1);
 
     cmdline->AddOptionFlag(
         '\0', "std_quant",
@@ -197,6 +222,9 @@ struct Args {
   // References (ids) of specific options to check if they were matched.
   CommandLineParser::OptionId opt_distance_id = -1;
   CommandLineParser::OptionId opt_quality_id = -1;
+  CommandLineParser::OptionId opt_progressive_id = -1;
+  CommandLineParser::OptionId opt_nowd_id = -1;
+  CommandLineParser::OptionId opt_notrellis_id = -1;
 };
 
 bool ValidateArgs(const Args& args) {
@@ -224,7 +252,7 @@ bool ValidateArgs(const Args& args) {
     fprintf(stderr, "RGB colorspace only supports 4:4:4 (no subsampling)\n");
     return false;
   }
-  if (settings.progressive_level < 0 || settings.progressive_level > 2) {
+  if (settings.progressive_level < 0 || settings.progressive_level > 3) {
     fprintf(stderr, "Invalid --progressive_level argument\n");
     return false;
   }
@@ -297,48 +325,70 @@ int CJpegliMain(int argc, const char* argv[]) {
     fprintf(stderr, "Read %ux%u image, %" PRIuS " bytes.\n", ppf.info.xsize,
             ppf.info.ysize, input_bytes.size());
   }
+  // Release raw encoded input bytes before pre-scans and JPEG encoding to cut
+  // peak memory usage (especially significant for large uncompressed PPMs).
   std::vector<uint8_t>().swap(input_bytes);
+
+  // Determine effective distance/subsampling/colorspace before pre-scans.
+  float calculated_distance =
+      cmdline.GetOption(args.opt_quality_id)->matched()
+          ? jpegli_quality_to_distance(args.settings.quality)
+          : args.settings.distance;
+
+  bool chroma_subsampling_specified =
+      !args.settings.chroma_subsampling.empty();
+  std::string effective_subsampling;
+  bool heuristic_420_applied = false;
+  bool heuristic_rgb_applied = false;
+
+  if (args.settings.rgb) {
+    effective_subsampling = "444";
+  } else if (chroma_subsampling_specified) {
+    effective_subsampling = args.settings.chroma_subsampling;
+  } else if (!args.settings.xyb && calculated_distance >= 1.9f) {
+    effective_subsampling = "420";
+    heuristic_420_applied = true;
+  } else {
+    effective_subsampling = "444";
+  }
+
+  if (!args.settings.rgb && !args.settings.xyb && !args.settings.yuv &&
+      calculated_distance <= 0.01f && ppf.info.num_color_channels >= 3) {
+    heuristic_rgb_applied = true;
+  }
+
+  bool is_420 = !args.settings.rgb && (effective_subsampling == "420");
 
   {
     float correction = args.color_shift_correction;
     if (correction < 0.0f) {
-      // Auto-detect warm yellow pixels in the image.
-      // In warm tones, asymmetric Cb/Cr quantization and deadzoning causes 
-      // Cb coefficients to round to 0 earlier than Cr, shifting color hue
-      // and desaturating fine yellow details.
-      float warm_pixels = 0.0f;
-      float total_pixels = 0.0f;
-      for (const auto& img : ppf.frames) {
-        if (img.color.format.num_channels < 3 || args.settings.xyb || args.settings.rgb) continue;
-        size_t stride_y = std::max<size_t>(1, img.color.ysize / 128);
-        size_t stride_x = std::max<size_t>(1, img.color.xsize / 128);
-        const float u16_scale =
-            (img.color.format.data_type == JPEGLI_TYPE_UINT16 &&
-             ppf.info.bits_per_sample >= 9 && ppf.info.bits_per_sample < 16)
-                ? (65535.0f /
-                   static_cast<float>((1u << ppf.info.bits_per_sample) - 1u))
-                : 1.0f;
-        for (size_t y = 0; y < img.color.ysize; y += stride_y) {
-          for (size_t x = 0; x < img.color.xsize; x += stride_x) {
-            float r = std::min(1.0f, img.color.GetPixelValue(y, x, 0) * u16_scale);
-            float g = std::min(1.0f, img.color.GetPixelValue(y, x, 1) * u16_scale);
-            float b = std::min(1.0f, img.color.GetPixelValue(y, x, 2) * u16_scale);
-            if (r > g && g > b && r < 0.8f && r > 0.2f && (r - g) > 0.05f) {
-              warm_pixels += 1.0f;
-            }
-            total_pixels += 1.0f;
-          }
-        }
-      }
-      if (total_pixels > 0.0f) {
-        correction = std::min(1.0f, (warm_pixels / total_pixels) * 10.0f);
-      } else {
+      if (args.settings.xyb || args.settings.rgb || heuristic_rgb_applied) {
         correction = 0.0f;
+      } else {
+        const bool is_explicit_444 = (effective_subsampling == "444");
+        correction = jpegli::extras::DetectColorShiftCorrection(
+            ppf, is_explicit_444, args.settings.use_sharpyuv);
       }
     } else {
       correction = std::min(1.0f, std::max(0.0f, correction));
+      if (correction >= 0.95f) {
+        correction = 1.0f;
+      }
     }
     args.settings.color_shift_correction = correction;
+    if (!args.quiet && correction > 0.0f) {
+      fprintf(stderr, "Color shift correction factor: %.3f\n", correction);
+    }
+    // Auto-detect saturated red/cyan/magenta content once up front so
+    // --target_size iterations reuse the result without re-scanning.
+    if (!args.settings.xyb && !args.settings.rgb && !heuristic_rgb_applied &&
+        !args.settings.use_std_quant_tables) {
+      float sat_scale = jpegli::extras::DetectSaturatedRedChromaScale(ppf);
+      args.settings.chroma_ac_scale = sat_scale;
+      if (!args.quiet && sat_scale != 1.0f) {
+        fprintf(stderr, "Saturated chroma AC scale: %.2f\n", sat_scale);
+      }
+    }
   }
 
   if (!ValidateArgs(args) || !SetDistance(args, cmdline, &args.settings)) {
@@ -371,35 +421,19 @@ int CJpegliMain(int argc, const char* argv[]) {
     args.settings.energy_based_rdoq = 1;
   }
 
-  float calculated_distance =
-      cmdline.GetOption(args.opt_quality_id)->matched()
-          ? jpegli_quality_to_distance(args.settings.quality)
-          : args.settings.distance;
-
-  bool chroma_subsampling_specified =
-      !args.settings.chroma_subsampling.empty();
-  std::string effective_subsampling;
-  bool heuristic_420_applied = false;
-  bool heuristic_rgb_applied = false;
-
-  if (args.settings.rgb) {
-    effective_subsampling = "444";
-  } else if (chroma_subsampling_specified) {
-    effective_subsampling = args.settings.chroma_subsampling;
-  } else if (!args.settings.xyb && calculated_distance >= 1.9f) {
-    effective_subsampling = "420";
-    heuristic_420_applied = true;
-  } else {
-    effective_subsampling = "444";
+  if (args.settings.adaptive_quantization_mode >= 2) {
+    if (!cmdline.GetOption(args.opt_nowd_id)->matched()) {
+      args.settings.wasserstein_quant = true;
+    }
   }
-
-  if (!args.settings.rgb && !args.settings.xyb && !args.settings.yuv &&
-      calculated_distance <= 0.01f && ppf.info.num_color_channels >= 3) {
-    heuristic_rgb_applied = true;
+  if (args.settings.adaptive_quantization_mode >= 3) {
+    if (!cmdline.GetOption(args.opt_notrellis_id)->matched()) {
+      args.settings.trellis_rdoq = true;
+    }
+    if (!cmdline.GetOption(args.opt_progressive_id)->matched()) {
+      args.settings.progressive_level = 3;
+    }
   }
-
-  bool is_420 = !args.settings.rgb && (effective_subsampling == "420");
-
   if (!args.quiet) {
     if (heuristic_420_applied) {
       if (!args.settings.use_sharpyuv && !args.settings.xyb) {
@@ -459,7 +493,9 @@ int CJpegliMain(int argc, const char* argv[]) {
         s.xyb ? "XYB" : (s.rgb || heuristic_rgb_applied ? "RGB" : "YUV");
     const char* aq_str = "noAQ";
     if (s.use_adaptive_quantization && s.adaptive_quantization_mode > 0) {
-      aq_str = s.adaptive_quantization_mode == 2 ? "AQ2" : "AQ1";
+      aq_str = s.adaptive_quantization_mode >= 3
+                   ? "AQ3"
+                   : (s.adaptive_quantization_mode == 2 ? "AQ2" : "AQ1");
     }
     fprintf(stderr, "Encoding [%s%s d%.3f%s%s %s p%d %s]\n",
             colorspace_str, effective_subsampling.c_str(),
